@@ -2,13 +2,14 @@ import asyncio
 import json
 import random
 import signal
+import time
 from typing import Any, Dict, Optional, Set
 
 import websockets
 from websockets.asyncio.server import ServerConnection
 
 from audio_engine import AudioEngine
-from config import CONFIRM_TIMEOUT_SEC, OLLAMA_MODEL, WS_HOST, WS_PORT
+from config import ACTIVE_SESSION_TIMEOUT_SEC, CONFIRM_TIMEOUT_SEC, OLLAMA_MODEL, WS_HOST, WS_PORT
 from executor import CommandExecutor
 from llm_router import LocalLLMRouter
 from screen_context import get_active_window_context
@@ -37,11 +38,17 @@ class JarvisServer:
         self.last_transcript = ""
         self.pending_confirmation: Optional[Dict[str, Any]] = None
         self._auto_idle_task: Optional[asyncio.Task] = None
+        self._standby_task: Optional[asyncio.Task] = None
         self._command_lock: Optional[asyncio.Lock] = None
         self._confirm_seq = 0
         self._audio_ready = False
         self._llm_ready = False
         self._greeted = False
+        self.active_session = False
+        self.standby_at: float = 0.0  # epoch timestamp when current 2-min sliding window expires
+        self.chat_messages: list[Dict[str, str]] = []
+        self.active_session = False
+        self.chat_messages: list[Dict[str, str]] = []
 
     def _state_payload(self) -> Dict[str, Any]:
         return {
@@ -53,6 +60,11 @@ class JarvisServer:
             "voice_enabled": self.tts.enabled if self.tts else True,
             "samples_learned": self.audio.profile.samples_learned if self.audio else 0,
             "model": OLLAMA_MODEL,
+            "active_session": self.active_session,
+            "standby_at": self.standby_at,
+            "chat": list(self.chat_messages),
+            "active_session": self.active_session,
+            "chat": list(self.chat_messages),
         }
 
     async def broadcast(self, message: Dict[str, Any]) -> None:
@@ -134,6 +146,120 @@ class JarvisServer:
         if self._auto_idle_task and not self._auto_idle_task.done():
             self._auto_idle_task.cancel()
 
+    def _cancel_standby_timer(self) -> None:
+        if self._standby_task and not self._standby_task.done():
+            self._standby_task.cancel()
+
+    def _enter_active_session(self) -> None:
+        """Starts or refreshes the 2-minute Active chat session (keeps context & chat window open)."""
+        self.active_session = True
+        self.standby_at = 0.0  # paused while actively processing/speaking; resets to now + 120s when done
+        self.llm.start_session()
+        if self.audio:
+            self.audio.set_active_session(True)
+        self._cancel_standby_timer()
+
+    async def _end_session_to_standby(self) -> None:
+        """Closes the active chat session, wipes all chat messages & LLM context, and enters Standby."""
+        self._cancel_auto_idle()
+        self._cancel_standby_timer()
+        self.active_session = False
+        self.standby_at = 0.0
+        self.chat_messages.clear()
+        self.last_transcript = ""
+        self.llm.clear_session()
+        if self.audio:
+            self.audio.set_active_session(False)
+        if self.audio and not self.audio.mic_enabled:
+            await self.set_state("muted", "Microphone off", transcript="")
+        else:
+            await self.set_state("idle", "Say 'Hey Edith'", transcript="")
+
+    def _schedule_active_listening(self, settle_delay: float = 2.6) -> None:
+        """Cancels any previous timer and starts a fresh 2-minute sliding countdown from NOW
+        (never piles up). When 2 minutes of inactivity elapse, closes & deletes the chat."""
+        self._cancel_auto_idle()
+        self._cancel_standby_timer()
+        self.standby_at = time.time() + ACTIVE_SESSION_TIMEOUT_SEC
+
+        async def _to_active():
+            await asyncio.sleep(settle_delay)
+            if self.pending_confirmation is not None or not self.active_session:
+                return
+            if self.audio and not self.audio.mic_enabled:
+                await self.set_state("muted", "Microphone off")
+            else:
+                await self.set_state(
+                    "active",
+                    "Listening — no wake word needed (say 'standby' to close)",
+                    extra={"action_label": "Active Chat"},
+                )
+
+        async def _to_standby():
+            await asyncio.sleep(ACTIVE_SESSION_TIMEOUT_SEC)
+            if self.pending_confirmation is not None:
+                return
+            await self._end_session_to_standby()
+
+        self._auto_idle_task = asyncio.create_task(_to_active())
+        self._standby_task = asyncio.create_task(_to_standby())
+
+    def _cancel_standby_timer(self) -> None:
+        if self._standby_task and not self._standby_task.done():
+            self._standby_task.cancel()
+
+    def _enter_active_session(self) -> None:
+        """Starts or refreshes the 2-minute Active chat session (keeps context & chat window open)."""
+        self.active_session = True
+        self.llm.start_session()
+        if self.audio:
+            self.audio.set_active_session(True)
+        self._cancel_standby_timer()
+
+    async def _end_session_to_standby(self) -> None:
+        """Closes the active chat session, wipes all chat messages & LLM context, and enters Standby."""
+        self._cancel_auto_idle()
+        self._cancel_standby_timer()
+        self.active_session = False
+        self.chat_messages.clear()
+        self.last_transcript = ""
+        self.llm.clear_session()
+        if self.audio:
+            self.audio.set_active_session(False)
+        if self.audio and not self.audio.mic_enabled:
+            await self.set_state("muted", "Microphone off", transcript="")
+        else:
+            await self.set_state("idle", "Say 'Hey Edith'", transcript="")
+
+    def _schedule_active_listening(self, settle_delay: float = 2.6) -> None:
+        """Cancels any previous timer and starts a fresh 2-minute sliding countdown from NOW
+        (never piles up). When 2 minutes of inactivity elapse, closes & deletes the chat."""
+        self._cancel_auto_idle()
+        self._cancel_standby_timer()
+        self.standby_at = time.time() + ACTIVE_SESSION_TIMEOUT_SEC
+
+        async def _to_active():
+            await asyncio.sleep(settle_delay)
+            if self.pending_confirmation is not None or not self.active_session:
+                return
+            if self.audio and not self.audio.mic_enabled:
+                await self.set_state("muted", "Microphone off")
+            else:
+                await self.set_state(
+                    "active",
+                    "Listening — no wake word needed (say 'standby' to close)",
+                    extra={"action_label": "Active Chat"},
+                )
+
+        async def _to_standby():
+            await asyncio.sleep(ACTIVE_SESSION_TIMEOUT_SEC)
+            if self.pending_confirmation is not None:
+                return
+            await self._end_session_to_standby()
+
+        self._auto_idle_task = asyncio.create_task(_to_active())
+        self._standby_task = asyncio.create_task(_to_standby())
+
     def _schedule_return_to_idle(self, delay: float = 3.2) -> None:
         self._cancel_auto_idle()
 
@@ -141,12 +267,25 @@ class JarvisServer:
             await asyncio.sleep(delay)
             if self.pending_confirmation is not None:
                 return
-            if self.audio and not self.audio.mic_enabled:
+            if self.active_session:
+                await self.set_state(
+                    "active",
+                    "Listening — no wake word needed (say 'standby' to close)",
+                    extra={"action_label": "Active Chat"},
+                )
+            elif self.audio and not self.audio.mic_enabled:
                 await self.set_state("muted", "Microphone off")
             else:
                 await self.set_state("idle", "Say 'Hey Edith'")
 
         self._auto_idle_task = asyncio.create_task(_reset())
+
+    def _append_chat(self, role: str, text: str) -> None:
+        t = (text or "").strip()
+        if not t:
+            return
+        self.chat_messages.append({"role": role, "text": t})
+        self.chat_messages = self.chat_messages[-16:]
 
     async def handle_user_command(self, text: str) -> None:
         cleaned = text.strip()
@@ -161,20 +300,37 @@ class JarvisServer:
                 await self._handle_user_command_locked(cleaned)
             except Exception as exc:
                 await self.set_state("error", f"Internal error: {exc}", transcript=cleaned)
-                self._schedule_return_to_idle(4.5)
+                if self.active_session:
+                    self._schedule_active_listening(4.0)
+                else:
+                    self._schedule_return_to_idle(4.5)
 
     async def _handle_user_command_locked(self, cleaned: str) -> None:
         if self.audio:
             self.audio.set_busy(True, "command")
 
         self._cancel_auto_idle()
+        self._cancel_standby_timer()
+        self._enter_active_session()
         self.pending_confirmation = None
         screen_ctx = get_active_window_context()
+        self._append_chat("user", cleaned)
         await self.set_state("thinking", "Processing command...", transcript=cleaned)
 
         try:
             decision = await self.llm.route(cleaned, screen_ctx=screen_ctx)
             kind = decision.get("type")
+
+            if kind == "standby":
+                bye_text = decision.get("text", "Going to standby!")
+                await self.set_state("done", bye_text, transcript=cleaned, extra={"action_label": "Standby"})
+                if self.tts:
+                    self.tts.speak(bye_text)
+                async def _delayed_standby():
+                    await asyncio.sleep(2.0)
+                    await self._end_session_to_standby()
+                self._standby_task = asyncio.create_task(_delayed_standby())
+                return
 
             if kind == "tool_call":
                 tool_name = decision["tool_name"]
@@ -205,22 +361,28 @@ class JarvisServer:
                 label = result.get("action_label", "Done")
                 detail = result.get("detail", "")
                 final_state = "done" if result.get("ok") else "error"
+                spoken = detail if (tool_name in ("system_control", "spotify_control", "read_screen", "answer_from_web") and detail) else label
+                self._append_chat("assistant", spoken)
+                self.llm.record_turn(cleaned, spoken)
                 await self.set_state(final_state, detail or label, transcript=cleaned, extra={"action_label": label})
                 if self.tts:
-                    spoken = detail if (tool_name in ("system_control", "spotify_control", "read_screen") and detail) else label
                     self.tts.speak(spoken)
-                self._schedule_return_to_idle(3.5)
+                self._schedule_active_listening(2.8)
 
             elif kind == "reply":
                 reply_text = decision.get("text", "Done.")
+                self._append_chat("assistant", reply_text)
+                self.llm.record_turn(cleaned, reply_text)
                 await self.set_state("done", reply_text, transcript=cleaned, extra={"action_label": "E.D.I.T.H."})
                 if self.tts:
                     self.tts.speak(reply_text)
-                self._schedule_return_to_idle(4.5)
+                self._schedule_active_listening(3.2)
 
             else:
-                await self.set_state("error", decision.get("text", "LLM error"), transcript=cleaned)
-                self._schedule_return_to_idle(4.5)
+                err_text = decision.get("text", "LLM error")
+                self._append_chat("assistant", err_text)
+                await self.set_state("error", err_text, transcript=cleaned)
+                self._schedule_active_listening(3.5)
         finally:
             if self.audio:
                 self.audio.set_busy(False, "command")
@@ -292,6 +454,10 @@ class JarvisServer:
                     self.audio.trigger_listen()
                 elif mtype == "train_voice" and self.audio:
                     self.audio.start_training()
+                elif mtype == "standby":
+                    if self.tts:
+                        self.tts.cancel()
+                    asyncio.create_task(self._end_session_to_standby())
                 elif mtype == "cancel":
                     self.pending_confirmation = None
                     if self.audio:

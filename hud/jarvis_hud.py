@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import math
 import signal
@@ -40,6 +41,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QPushButton,
     QSystemTrayIcon,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -49,6 +51,7 @@ WS_URI = "ws://127.0.0.1:8765"
 STATE_COLORS = {
     "initializing": QColor("#38BDF8"),
     "idle": QColor("#00E5FF"),
+    "active": QColor("#22D3EE"),
     "listening": QColor("#4DFAFF"),
     "thinking": QColor("#FFB800"),
     "executing": QColor("#FFB800"),
@@ -335,6 +338,11 @@ class JarvisHUD(QWidget):
         self.dock_corner = "right"  # "right" or "left"
         self._drag_offset: Optional[QPoint] = None
         self._custom_pos = False
+        self._standby_at: float = 0.0
+
+        self._countdown_timer = QTimer(self)
+        self._countdown_timer.timeout.connect(self._update_standby_countdown)
+        self._countdown_timer.start(1000)
 
         self.setWindowFlags(
             Qt.FramelessWindowHint
@@ -386,6 +394,16 @@ class JarvisHUD(QWidget):
         self.lbl_detail.setWordWrap(True)
         self.lbl_detail.hide()
         panel_layout.addWidget(self.lbl_detail)
+
+        # Scrollable active-session chat window (automatically cleared & hidden on Standby)
+        self.chat_view = QTextBrowser(self.panel)
+        self.chat_view.setObjectName("hudChat")
+        self.chat_view.setReadOnly(True)
+        self.chat_view.setOpenExternalLinks(False)
+        self.chat_view.setMaximumHeight(165)
+        self.chat_view.setMinimumHeight(60)
+        self.chat_view.hide()
+        panel_layout.addWidget(self.chat_view)
 
         # Safety confirmation bar for dangerous shell commands
         self.confirm_row_widget = QWidget(self.panel)
@@ -452,6 +470,13 @@ class JarvisHUD(QWidget):
         status_col.addWidget(self.lbl_dock_sub)
         details_layout.addLayout(status_col)
         details_layout.addStretch()
+
+        self.btn_sleep = QPushButton("SLEEP")
+        self.btn_sleep.setObjectName("btnMini")
+        self.btn_sleep.setToolTip("End active chat & go to Standby (clears context)")
+        self.btn_sleep.setCursor(Qt.PointingHandCursor)
+        self.btn_sleep.hide()
+        details_layout.addWidget(self.btn_sleep)
 
         self.btn_type = QPushButton("CMD")
         self.btn_type.setObjectName("btnMini")
@@ -533,6 +558,15 @@ class JarvisHUD(QWidget):
                 font-family: 'Consolas', monospace;
                 font-size: 16px;
             }
+            #hudChat {
+                background-color: rgba(12, 24, 44, 185);
+                border: 1px solid rgba(0, 229, 255, 75);
+                border-radius: 12px;
+                padding: 8px 10px;
+                color: #E2E8F0;
+                font-family: 'Segoe UI', sans-serif;
+                font-size: 14px;
+            }
             #btnMicOn {
                 background-color: rgba(0, 229, 255, 42);
                 color: #00F0FF;
@@ -613,6 +647,7 @@ class JarvisHUD(QWidget):
         self.bridge.connection_changed.connect(self._on_connection)
 
         self.btn_mic.clicked.connect(self.toggle_mic)
+        self.btn_sleep.clicked.connect(lambda: self.bridge.send({"type": "standby"}))
         self.orb.clicked.connect(self._on_orb_clicked)
         self.btn_type.clicked.connect(self._toggle_text_input)
         self.btn_send.clicked.connect(self._send_typed_command)
@@ -721,6 +756,7 @@ class JarvisHUD(QWidget):
         badge_map = {
             "initializing": ("LOADING", "#38BDF8"),
             "idle": ("STANDBY", "#00E5FF"),
+            "active": ("ACTIVE", "#22D3EE"),
             "listening": ("LISTENING", "#4DFAFF"),
             "thinking": ("ANALYZING", "#FFB800"),
             "executing": ("EXECUTING", "#FFB800"),
@@ -739,10 +775,34 @@ class JarvisHUD(QWidget):
         # Dock subtitle
         if state == "idle":
             self.lbl_dock_sub.setText("SAY 'HEY EDITH'")
+        elif state == "active":
+            self.lbl_dock_sub.setText("ACTIVE CHAT")
         elif state == "muted":
             self.lbl_dock_sub.setText("LISTENING PAUSED")
         else:
             self.lbl_dock_sub.setText(badge_text)
+
+        # Render current session chat log (cleared automatically on Standby)
+        chat = msg.get("chat") or []
+        if chat and state != "idle":
+            lines = []
+            for item in chat[-10:]:
+                role = item.get("role", "")
+                txt = html.escape(str(item.get("text", "")))
+                if role == "user":
+                    lines.append(f"<div style='margin-bottom:4px;'><span style='color:#38BDF8;font-weight:700;'>You:</span> <span style='color:#CBD5E1;'>{txt}</span></div>")
+                else:
+                    lines.append(f"<div style='margin-bottom:6px;'><span style='color:#00F5A0;font-weight:700;'>Edith:</span> <span style='color:#F8FAFC;'>{txt}</span></div>")
+            self.chat_view.setHtml("".join(lines))
+            self.chat_view.verticalScrollBar().setValue(self.chat_view.verticalScrollBar().maximum())
+            self.chat_view.show()
+        else:
+            self.chat_view.clear()
+            self.chat_view.hide()
+
+        self.btn_sleep.setVisible(bool(msg.get("active_session", False)))
+        self._standby_at = float(msg.get("standby_at", 0.0) or 0.0)
+        self._update_standby_countdown()
 
         # Panel content
         if transcript:
@@ -766,10 +826,17 @@ class JarvisHUD(QWidget):
         self.confirm_row_widget.setVisible(state == "confirm")
 
         should_expand = (
-            state in ("initializing", "listening", "thinking", "executing", "done", "confirm", "error")
+            state in ("initializing", "active", "listening", "thinking", "executing", "done", "confirm", "error")
             or self.input_row_widget.isVisible()
         )
         self._set_expanded(should_expand)
+
+    def _update_standby_countdown(self) -> None:
+        if self.current_state == "active" and self._standby_at > 0:
+            rem = max(0, int(round(self._standby_at - time.time())))
+            mins, secs = divmod(rem, 60)
+            self.lbl_badge.setText(f"ACTIVE {mins}:{secs:02d}")
+            self.lbl_dock_sub.setText(f"ACTIVE · {mins}:{secs:02d}")
 
     def _apply_compact_mode(self) -> None:
         self.panel.hide()

@@ -21,6 +21,7 @@ from config import (
     SAMPLE_RATE,
     SILENCE_DURATION_SEC,
     SILENCE_RMS_THRESHOLD,
+    WHISPER_CACHE_DIR,
     WHISPER_COMPUTE_TYPE,
     WHISPER_DEVICE,
     WHISPER_MODEL,
@@ -81,6 +82,7 @@ class AudioEngine:
         self.profile = VoiceProfile()
 
         self._mic_enabled = True
+        self._active_session = False  # True during 2-min active conversation (no wake word needed)
         self._busy_reasons: set[str] = set()
         self._busy_lock = threading.Lock()
         self._busy_cleared_at: float = 0.0
@@ -110,11 +112,13 @@ class AudioEngine:
 
         device = WHISPER_DEVICE
         compute_type = WHISPER_COMPUTE_TYPE
+        os.makedirs(WHISPER_CACHE_DIR, exist_ok=True)
         if device in ("auto", "cuda"):
             try:
-                model = WhisperModel(WHISPER_MODEL, device="cuda", compute_type=compute_type)
+                model = WhisperModel(WHISPER_MODEL, device="cuda", compute_type=compute_type, download_root=WHISPER_CACHE_DIR)
                 # Verify CUDA runtime DLLs (cuBLAS/cuDNN) work with a tiny dummy pass
-                list(model.transcribe(np.zeros(SAMPLE_RATE // 4, dtype=np.float32), language="en", beam_size=1)[0])
+                dummy_lang = "en" if WHISPER_MODEL.endswith(".en") else None
+                list(model.transcribe(np.zeros(SAMPLE_RATE // 4, dtype=np.float32), language=dummy_lang, beam_size=1)[0])
                 self._whisper_model = model
                 self._on_cuda = True
                 self._models_ready = True
@@ -127,6 +131,7 @@ class AudioEngine:
             WHISPER_MODEL,
             device="cpu",
             compute_type="int8",
+            download_root=WHISPER_CACHE_DIR,
         )
         self._models_ready = True
         print(f"[JARVIS] Whisper STT ready: {WHISPER_MODEL} on CPU (int8).", flush=True)
@@ -142,6 +147,10 @@ class AudioEngine:
         self._stop_event.set()
         self._cancel_listen.set()
         self.profile.flush()
+
+    def set_active_session(self, active: bool) -> None:
+        """Toggles continuous active listening (no wake word required during the 2-min session)."""
+        self._active_session = bool(active)
 
     def set_mic_enabled(self, enabled: bool) -> None:
         self._mic_enabled = bool(enabled)
@@ -229,9 +238,10 @@ class AudioEngine:
 
     def _transcribe_audio(self, audio_np: np.ndarray, use_prompt: bool = True, beam_size: int = 1) -> str:
         norm = self._normalize_audio(audio_np)
+        lang = "en" if WHISPER_MODEL.endswith(".en") else None
         segments, _ = self._whisper_model.transcribe(
             norm,
-            language="en",
+            language=lang,
             beam_size=beam_size,
             best_of=beam_size,
             # Temperature fallback + compression_ratio_threshold + repetition_penalty prevent
@@ -269,6 +279,30 @@ class AudioEngine:
         if len(captured) < 4:
             return
         audio_np = np.concatenate(captured).astype(np.float32) / 32768.0
+
+        # Active session mode: user is already in a 2-minute conversation -> no wake word needed!
+        if self._active_session:
+            try:
+                text = self._transcribe_audio(audio_np, beam_size=2 if self._on_cuda else 1)
+            except Exception:
+                return
+            if not text or len(text.strip()) < 2:
+                return
+            # If the user still said "Hey Edith ..." out of habit, strip the wake prefix cleanly
+            try:
+                matched, remainder, _ = self.profile.match_wake_word(audio_np, text)
+                if matched:
+                    if len(remainder) >= 2:
+                        self._emit_transcript(remainder)
+                    else:
+                        self._capture_and_transcribe(audio_q, flush=False)
+                    return
+            except Exception:
+                pass
+            print(f"[JARVIS] Active session heard: '{text}'", flush=True)
+            self._emit_transcript(text)
+            return
+
         long_burst = audio_np.size > int(SAMPLE_RATE * (self._WAKE_QUICK_CHECK_SEC + 0.6))
 
         # CPU saver: for long bursts (normal conversation / TV) only transcribe the opening
@@ -425,8 +459,9 @@ class AudioEngine:
                             if wake_speaking:
                                 wake_frames.append(chunk)
                                 wake_silence_chunks += 1
-                                # ~0.64s pause after speech -> check for "Hey Edith" (avoids cutting off long one-breath commands)
-                                if wake_silence_chunks >= 8:
+                                # Wait slightly longer (~1.04s) in active mode so multi-word commands aren't cut off
+                                needed_silence = 13 if self._active_session else 8
+                                if wake_silence_chunks >= needed_silence:
                                     captured = list(wake_frames)
                                     wake_frames.clear()
                                     wake_speaking = False

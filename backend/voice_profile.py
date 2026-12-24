@@ -225,6 +225,7 @@ class VoiceProfile:
         words = [
             "Hey Edith", "Edith", "Spotify", "YouTube", "Instagram", "Google",
             "Chrome", "Brave", "VS Code", "Discord", "WhatsApp", "Notepad", "Settings",
+            "kholo", "band karo", "chalao", "roko", "kam karo", "badhao", "gaana", "kya haal hai",
         ]
         if CUSTOM_VOCAB_PATH.exists():
             try:

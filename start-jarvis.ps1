@@ -20,6 +20,10 @@ Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" | Where-Object {
 }
 
 # Start Ollama in the background if installed and not already running
+if (-not $env:OLLAMA_MODELS) {
+    $userOllamaModels = [Environment]::GetEnvironmentVariable("OLLAMA_MODELS", "User")
+    if ($userOllamaModels) { $env:OLLAMA_MODELS = $userOllamaModels }
+}
 $ollama = Get-Command ollama -ErrorAction SilentlyContinue
 $ollamaPath = if ($ollama) { $ollama.Source } elseif (Test-Path "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe") { "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe" } else { $null }
 if ($ollamaPath) {

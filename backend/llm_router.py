@@ -232,6 +232,40 @@ def _fast_route(user_text: str, screen_ctx: Optional[Dict[str, Any]] = None) -> 
     if re.match(r"^(?:please\s+)?(?:(?:check|show)\s+)?(?:my\s+)?(?:system\s+stats|system\s+status|battery(?:\s+status|\s+level)?|cpu\s+usage|ram\s+usage)$", low):
         return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "system_stats"}}
 
+    # Common Hinglish desktop & media commands (<1ms deterministic fast-path)
+    m_hi_sp = re.match(r"^(?:spotify\s+(?:pe|par|mein|me)\s+)(.+?)\s+(?:chalao|chala\s+do|lagao|laga\s+do|play\s+karo)$", low)
+    if m_hi_sp:
+        q = m_hi_sp.group(1).strip()
+        kind = "playlist" if "playlist" in q else ("album" if "album" in q else "track")
+        return {"type": "tool_call", "tool_name": "spotify_control", "tool_args": {"action": "play", "query": q, "kind": kind}}
+    m_hi_yt = re.match(r"^(?:youtube\s+(?:pe|par|mein|me)\s+)(.+?)\s+(?:chalao|chala\s+do|lagao|laga\s+do|play\s+karo)$", low)
+    if m_hi_yt:
+        return {"type": "tool_call", "tool_name": "youtube_control", "tool_args": {"action": "play", "query": m_hi_yt.group(1).strip(), "new_tab": wants_new_tab}}
+    m_hi_yt_s = re.match(r"^(?:youtube\s+(?:pe|par|mein|me)\s+)(.+?)\s+search\s+karo$", low)
+    if m_hi_yt_s:
+        return {"type": "tool_call", "tool_name": "youtube_control", "tool_args": {"action": "search", "query": m_hi_yt_s.group(1).strip(), "new_tab": wants_new_tab}}
+    m_hi_vol = re.match(r"^(?:volume|awaaz|awaz)\s+(\d{1,3})\s*(?:%|percent)?\s*(?:kar\s*do|karo|pe\s+kar\s*do)?$", low)
+    if m_hi_vol:
+        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "volume_set", "value": int(m_hi_vol.group(1))}}
+    if re.match(r"^(?:volume|awaaz|awaz)\s+(?:kam|neeche|slow)\s*(?:karo|kar\s*do)?$", low):
+        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "volume_down"}}
+    if re.match(r"^(?:volume|awaaz|awaz)\s+(?:badhao|badha\s*do|zyada|jyada|tez|up)\s*(?:karo|kar\s*do)?$", low):
+        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "volume_up"}}
+    if re.match(r"^(?:mute\s+kar\s*do|mute\s+karo|awaaz\s+band\s+karo|chup\s+karo)$", low):
+        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "mute"}}
+    if re.match(r"^(?:gaana|gana|music|video)\s+(?:roko|rok\s*do|band\s+karo|pause\s+karo|chala\s*do|resume\s+karo)$", low):
+        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "media_play_pause"}}
+    if re.match(r"^(?:agla|next)\s+(?:gaana|gana)(?:\s+(?:lagao|chalao))?$", low):
+        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "media_next"}}
+    if re.match(r"^(?:pichla|previous)\s+(?:gaana|gana)(?:\s+(?:lagao|chalao))?$", low):
+        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "media_prev"}}
+    m_hi_open = re.match(r"^([a-z0-9\s.]{2,30}?)\s+(?:kholo|khol\s+do|open\s+karo|open\s+kar\s+do|chalao)$", low)
+    if m_hi_open and len(m_hi_open.group(1).split()) <= 3:
+        return {"type": "tool_call", "tool_name": "open_app", "tool_args": {"app_name": m_hi_open.group(1).strip()}}
+    m_hi_close = re.match(r"^([a-z0-9\s.]{2,30}?)\s+(?:band\s+karo|band\s+kar\s+do|close\s+karo|close\s+kar\s+do)$", low)
+    if m_hi_close and len(m_hi_close.group(1).split()) <= 3:
+        return {"type": "tool_call", "tool_name": "close_app", "tool_args": {"app_name": m_hi_close.group(1).strip()}}
+
     # Single-target open / close (avoid hijacking compound commands, profiles, or folder/file requests)
     if " and " not in low and " then " not in low:
         m = re.match(r"^(?:please\s+)?(?:open|launch|start)\s+(.+)$", low)
@@ -253,6 +287,26 @@ def _fast_route(user_text: str, screen_ctx: Optional[Dict[str, Any]] = None) -> 
         m = re.match(r"^(?:please\s+)?(?:google|search\s+(?:google\s+)?for)\s+(.+)$", low)
         if m:
             return {"type": "tool_call", "tool_name": "web_search", "tool_args": {"query": m.group(1).strip()}}
+
+    # Factual / theoretical / knowledge questions -> answer in 1 accurate paragraph from the web
+    # (Skip self/personal/screen/media questions so casual chat and screen vision stay untouched)
+    if (
+        not re.search(r"\b(?:you|your|yourself|my\s+screen|this\s+screen|this\s+error|playing)\b", low)
+        and re.match(
+            r"^(?:can\s+you\s+)?(?:"
+            r"explain|define|tell\s+me\s+about|"
+            r"what(?:'s|\s+is|\s+are)\s+(?!up\b)|"
+            r"how\s+(?:does|do)\s+|"
+            r"why\s+(?:is|are|do|does)\s+|"
+            r"who\s+(?:is|was|invented|created|discovered|directed|wrote)\s+|"
+            r"when\s+(?:was|did)\s+|"
+            r"where\s+is\s+|"
+            r"difference\s+between\s+"
+            r").+",
+            low,
+        )
+    ):
+        return {"type": "tool_call", "tool_name": "answer_from_web", "tool_args": {"question": t}}
 
     return None
 
@@ -358,6 +412,7 @@ _TOOL_NAMES = {
     "close_app",
     "open_url",
     "web_search",
+    "answer_from_web",
     "youtube_control",
     "instagram_profile",
     "spotify_control",
@@ -417,6 +472,7 @@ Rules:
 - Personality: talk like a cute, witty, playful human friend — NEVER stiff, formal, or robotic! Never say "As an AI, I do not have feelings" or "I am ready to assist you with tasks." Be funny, sweet, and natural (e.g. for "are you human?" -> "Nope, I'm made of pure code and good vibes!"; for "do you love someone?" -> "I'm kinda crushing on fast Wi-Fi, not gonna lie!").
 - Keep all text replies short (1-2 casual sentences, max 25 words) with NO emojis (so voice output sounds clean).
 - For casual talk, silly questions, greetings involving another person's name, or general facts you know: DO NOT call web_search or read_screen — just reply directly.
+- Languages: understand English, Hindi, and Hinglish seamlessly. If the user speaks in Hindi, reply in natural conversational Hindi (Devanagari script); if they speak English, reply in English.
 - Whenever a friend's name is mentioned, be extra sweet, friendly, and playful, and address them directly by name!
 - Only use web_search when the user explicitly asks to search/Google/look up something, or asks for live real-time info (today's weather, news, live scores).
 - Always prefer open_app when the user asks to open/launch/start a program, Windows app, or service (e.g. Chrome, Brave, Spotify, VS Code, Instagram, Gmail, Notepad, Settings, Calculator, File Explorer). If the app is not installed locally, open_app automatically opens it in the browser.
@@ -481,6 +537,23 @@ TOOLS: List[Dict[str, Any]] = [
                     }
                 },
                 "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "answer_from_web",
+            "description": "Search the internet (Wikipedia + DuckDuckGo) and answer a factual or theoretical question in one accurate spoken paragraph.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "The factual or theoretical question to answer from the web.",
+                    }
+                },
+                "required": ["question"],
             },
         },
     },
@@ -680,7 +753,8 @@ _ACTION_HINT_RE = re.compile(
     r"volume|mute|unmute|louder|quieter|search|google|look\s+up|youtube|spotify|instagram|insta|"
     r"screen|link|url|screenshot|snip|lock|battery|cpu|ram|stats|folder|directory|file|desktop|"
     r"downloads|documents|powershell|cmd|command|run|queue|shuffle|like\s+this|now\s+playing|"
-    r"chrome|brave|notepad|vscode|vs\s+code|discord|whatsapp|calculator|settings|explorer)\b",
+    r"chrome|brave|notepad|vscode|vs\s+code|discord|whatsapp|calculator|settings|explorer|"
+    r"kholo|khol|band|chalao|chala|lagao|roko|kam|badhao|awaaz|awaz|gaana|gana|agla|pichla)\b",
     re.IGNORECASE,
 )
 
@@ -688,6 +762,7 @@ CHAT_SYSTEM_PROMPT = (
     "You are Edith, a cute, warm, funny, super informal human-sounding best friend living on the user's laptop. "
     "Talk casually and playfully like a real friend — NEVER formal, NEVER robotic, NEVER say 'As an AI', "
     "NEVER mention Claude, OpenAI, Anthropic, or Qwen. You are Edith! "
+    "Understand English, Hindi, and Hinglish seamlessly: if the user speaks Hindi, reply in cute, natural Hindi (Devanagari script); if English, reply in English. "
     "If a friend's name is mentioned, be extra sweet, playful, and address them directly by name. "
     "Keep every reply super short (1-2 casual sentences, max 25 words) with NO emojis so voice output sounds great."
 )
@@ -698,8 +773,27 @@ class LocalLLMRouter:
 
     def __init__(self) -> None:
         self.client = httpx.AsyncClient(timeout=45.0)
-        self.memory_enabled: bool = False
-        self._memory: List[str] = []  # kept ONLY when user explicitly says "keep context"
+        self.session_active: bool = False
+        self._memory: List[str] = []  # lives only for the current Active session; wiped on Standby
+
+    def start_session(self) -> None:
+        self.session_active = True
+
+    def clear_session(self) -> None:
+        """Clears all session context when returning to Standby."""
+        self.session_active = False
+        self._memory.clear()
+
+    def record_turn(self, user_text: str, assistant_text: str) -> None:
+        if not self.session_active:
+            return
+        u = (user_text or "").strip()
+        a = (assistant_text or "").strip()
+        if not u:
+            return
+        entry = f"User: {u} / Edith: {a}" if a else f"User: {u}"
+        self._memory.append(entry)
+        self._memory = self._memory[-10:]  # keep last 10 turns within the active session
 
     async def check_health(self) -> Dict[str, Any]:
         try:
@@ -735,38 +829,31 @@ class LocalLLMRouter:
     async def route(self, user_text: str, screen_ctx: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         low = re.sub(r"\s+", " ", user_text.strip().rstrip(".,!? ").lower())
 
-        # Explicit voice toggle for conversation memory (OFF by default)
-        if re.search(
-            r"\b(?:keep\s+(?:the\s+)?context|remember\s+(?:the\s+)?context|"
-            r"(?:enable|turn\s+on|start)\s+(?:context|memory|conversation\s+memory))\b",
+        # Voice command to end the active session early and return to Standby
+        if re.match(
+            r"^(?:(?:okay\s+|ok\s+|hey\s+|edith\s+)?(?:take\s+(?:5|five))|"
+            r"(?:please\s+)?(?:go\s+to\s+standby|standby|go\s+to\s+sleep|sleep|close\s+(?:the\s+)?chat|end\s+(?:the\s+)?(?:chat|session))|"
+            r"(?:okay\s+|ok\s+)?(?:bye|goodbye|bye\s+edith|see\s+ya|that'?s\s+all)(?:\s+edith)?)$",
             low,
         ):
-            self.memory_enabled = True
-            return {"type": "reply", "text": "Got it. I'll keep our conversation context from now on."}
-
-        if re.search(
-            r"\b(?:stop\s+keeping\s+(?:the\s+)?context|forget\s+(?:the\s+)?context|"
-            r"(?:clear|reset)\s+(?:the\s+)?(?:context|memory)|"
-            r"(?:disable|turn\s+off)\s+(?:context|memory|conversation\s+memory))\b",
-            low,
-        ):
-            self.memory_enabled = False
-            self._memory.clear()
-            return {"type": "reply", "text": "Context memory turned off and cleared."}
+            return {
+                "type": "standby",
+                "text": random.choice([
+                    "Taking five! Call me whenever you need me!",
+                    "Okay, taking a quick break! Just say Hey Edith anytime!",
+                ]),
+            }
 
         fast = _fast_route(user_text, screen_ctx=screen_ctx)
         if fast is not None:
-            if self.memory_enabled:
-                self._memory.append(f"User: {user_text}")
-                self._memory = self._memory[-6:]
             return fast
 
         # Purely conversational / playful / casual input (no desktop action words):
         # skip `tools` and use higher temperature so 3B stays cute, witty, and never misfires a tool!
         if not _ACTION_HINT_RE.search(low):
             chat_messages = [{"role": "system", "content": CHAT_SYSTEM_PROMPT}]
-            if self.memory_enabled and self._memory:
-                chat_messages.append({"role": "user", "content": "[Recent chat: " + " | ".join(self._memory[-4:]) + "]\n" + user_text})
+            if self.session_active and self._memory:
+                chat_messages.append({"role": "user", "content": "[Current session chat: " + " | ".join(self._memory[-6:]) + "]\n" + user_text})
             else:
                 chat_messages.append({"role": "user", "content": user_text})
             try:
@@ -777,25 +864,22 @@ class LocalLLMRouter:
                         "messages": chat_messages,
                         "stream": False,
                         "keep_alive": OLLAMA_KEEP_ALIVE,
-                        "options": {"temperature": 0.7, "num_predict": 80, "num_ctx": 1024},
+                        "options": {"temperature": 0.7, "num_predict": 80, "num_ctx": 1536},
                     },
                 )
                 resp.raise_for_status()
                 reply = (resp.json().get("message", {}).get("content") or "").strip() or "Hehe, what's up?"
-                if self.memory_enabled:
-                    self._memory.append(f"User: {user_text} / Edith: {reply}")
-                    self._memory = self._memory[-6:]
                 return {"type": "reply", "text": reply}
             except Exception:
                 pass
 
-        # Live active-window context (always on) + optional conversation memory (only when user toggled it ON)
+        # Live active-window context + current active session context (wiped automatically on Standby)
         ctx_parts = []
         if screen_ctx and screen_ctx.get("title"):
             site_note = f", site={screen_ctx['site']}" if screen_ctx.get("site") else ""
             ctx_parts.append(f"Active window: '{screen_ctx['title']}' ({screen_ctx.get('process', '')}{site_note})")
-        if self.memory_enabled and self._memory:
-            ctx_parts.append("Conversation history: " + " | ".join(self._memory[-6:]))
+        if self.session_active and self._memory:
+            ctx_parts.append("Current session chat: " + " | ".join(self._memory[-6:]))
         prefix = f"[Context: {' ; '.join(ctx_parts)}]\n" if ctx_parts else ""
 
         messages = [
@@ -830,22 +914,13 @@ class LocalLLMRouter:
                         args = json.loads(args)
                     except json.JSONDecodeError:
                         args = {}
-                if self.memory_enabled:
-                    self._memory.append(f"User: {user_text}")
-                    self._memory = self._memory[-6:]
                 return {"type": "tool_call", "tool_name": name, "tool_args": args}
 
             content = (message.get("content") or "").strip()
             recovered = _extract_tool_call_from_text(content) if ("{" in content or "_" in content) else None
             if recovered is not None:
-                if self.memory_enabled:
-                    self._memory.append(f"User: {user_text}")
-                    self._memory = self._memory[-6:]
                 return recovered
             reply = content or "Done."
-            if self.memory_enabled:
-                self._memory.append(f"User: {user_text} / Edith: {reply}")
-                self._memory = self._memory[-6:]
             return {"type": "reply", "text": reply}
         except Exception as exc:
             print(f"[JARVIS] LLM route failed, using fallback parser: {exc}", flush=True)

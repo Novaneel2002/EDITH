@@ -12,6 +12,7 @@ from app_index import AppIndex
 from config import DANGEROUS_COMMAND_PATTERNS, SAFE_COMMANDS
 from media_controller import SpotifyController, YouTubeController
 from screen_context import analyze_screen, extract_and_open_screen_link, navigate_in_tab
+from web_answer import answer_from_web
 
 # Windows virtual key codes for media & volume fallback
 VK_VOLUME_MUTE = 0xAD
@@ -224,6 +225,8 @@ class CommandExecutor:
                 return self.read_screen(str(args.get("question", "")))
             if tool_name == "open_screen_link":
                 return self.open_screen_link(str(args.get("hint", "")))
+            if tool_name == "answer_from_web":
+                return self.answer_from_web(str(args.get("question", "")))
             if tool_name == "spotify_control":
                 return self.spotify.control(
                     action=str(args.get("action", "play")),
@@ -282,6 +285,9 @@ class CommandExecutor:
 
     def open_screen_link(self, hint: str = "") -> Dict[str, Any]:
         return extract_and_open_screen_link(hint)
+
+    def answer_from_web(self, question: str = "") -> Dict[str, Any]:
+        return answer_from_web(question)
 
     def open_app(self, app_name: str) -> Dict[str, Any]:
         cleaned = app_name.strip()

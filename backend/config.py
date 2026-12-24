@@ -14,12 +14,16 @@ OLLAMA_KEEP_ALIVE = "30m"
 VISION_MODEL = os.environ.get("JARVIS_VISION_MODEL", "qwen2.5vl:3b")
 VISION_KEEP_ALIVE = "2m"
 
-# Local Speech-to-Text (faster-whisper) — small.en for high accuracy on accents & song names
-WHISPER_MODEL = os.environ.get("JARVIS_WHISPER_MODEL", "small.en")
+# Local Speech-to-Text (faster-whisper) — multilingual 'small' supports English, Hindi & Hinglish
+WHISPER_MODEL = os.environ.get("JARVIS_WHISPER_MODEL", "small")
 WHISPER_DEVICE = os.environ.get("JARVIS_WHISPER_DEVICE", "auto")        # Uses CUDA GPU if available, else CPU
 WHISPER_COMPUTE_TYPE = os.environ.get("JARVIS_WHISPER_COMPUTE", "int8_float16")
+WHISPER_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "whisper")
 
-# Local Neural Voice Output (Piper TTS - Confident female E.D.I.T.H. voice)
+# Voice Output: Edge Neural TTS (bubbly Indian English + Hindi) with 100% offline Piper fallback
+TTS_EDGE_ENABLED = os.environ.get("EDITH_EDGE_TTS", "1").strip().lower() not in ("0", "false", "no")
+TTS_EDGE_VOICE_EN = os.environ.get("EDITH_EDGE_VOICE_EN", "en-IN-NeerjaExpressiveNeural")
+TTS_EDGE_VOICE_HI = os.environ.get("EDITH_EDGE_VOICE_HI", "hi-IN-SwaraNeural")
 TTS_VOICE_NAME = os.environ.get("EDITH_TTS_VOICE", "en_US-lessac-high")
 TTS_VOICE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "voices")
 
@@ -89,3 +93,6 @@ SAFE_COMMANDS = {
 
 # Seconds before an unanswered APPROVE/CANCEL prompt is auto-cancelled
 CONFIRM_TIMEOUT_SEC = 30.0
+
+# Seconds E.D.I.T.H. stays in Active Mode (keeping chat window & context open) before returning to Standby
+ACTIVE_SESSION_TIMEOUT_SEC = 120.0

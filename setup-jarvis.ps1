@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 $Root = $PSScriptRoot
 $BackendDir = Join-Path $Root "backend"
 $VenvDir = Join-Path $BackendDir ".venv"
@@ -7,7 +7,7 @@ $Reqs = Join-Path $BackendDir "requirements.txt"
 $StartScript = Join-Path $Root "start-jarvis.ps1"
 $SpotifyScript = Join-Path $Root "setup-spotify.ps1"
 
-$WhisperModel = if ($env:JARVIS_WHISPER_MODEL) { $env:JARVIS_WHISPER_MODEL } else { "small.en" }
+$WhisperModel = if ($env:JARVIS_WHISPER_MODEL) { $env:JARVIS_WHISPER_MODEL } else { "small" }
 $TtsVoice     = if ($env:EDITH_TTS_VOICE)      { $env:EDITH_TTS_VOICE }      else { "en_US-lessac-high" }
 $LlmModel     = if ($env:JARVIS_LLM_MODEL)     { $env:JARVIS_LLM_MODEL }     else { "qwen2.5:3b" }
 $OllamaUrl    = if ($env:JARVIS_OLLAMA_URL)    { $env:JARVIS_OLLAMA_URL.TrimEnd("/") } else { "http://127.0.0.1:11434" }
@@ -90,7 +90,7 @@ Assert-LastExit "Upgrading pip"
 Assert-LastExit "Installing requirements"
 
 Write-Host "[3/5] Pre-downloading offline Whisper STT model ($WhisperModel)..." -ForegroundColor Cyan
-& $Python -c "import sys; from faster_whisper import WhisperModel; WhisperModel(sys.argv[1], device='cpu', compute_type='int8'); print(f'Whisper model cached offline: {sys.argv[1]}')" $WhisperModel
+& $Python -c "import os, sys; from faster_whisper import WhisperModel; cache = os.path.join(sys.argv[2], 'models', 'whisper'); os.makedirs(cache, exist_ok=True); WhisperModel(sys.argv[1], device='cpu', compute_type='int8', download_root=cache); print(f'Whisper model cached offline: {sys.argv[1]}')" $WhisperModel $BackendDir
 Assert-LastExit "Downloading Whisper model"
 
 Write-Host "[4/5] Pre-downloading offline Piper TTS voice ($TtsVoice)..." -ForegroundColor Cyan

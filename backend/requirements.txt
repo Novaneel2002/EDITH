@@ -14,3 +14,5 @@ nvidia-cublas-cu12
 nvidia-cudnn-cu12
 mss>=9.0.0
 pillow>=10.0.0
+ddgs>=7.0.0
+edge-tts>=7.0.0

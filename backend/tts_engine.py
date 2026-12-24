@@ -1,13 +1,24 @@
+import asyncio
+import io
 import queue
+import re
 import threading
 import urllib.request
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 import numpy as np
 import sounddevice as sd
 
-from config import TTS_VOICE_DIR, TTS_VOICE_NAME
+from config import (
+    TTS_EDGE_ENABLED,
+    TTS_EDGE_VOICE_EN,
+    TTS_EDGE_VOICE_HI,
+    TTS_VOICE_DIR,
+    TTS_VOICE_NAME,
+)
+
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 
 
 def _voice_url_base(voice_name: str) -> str:
@@ -17,10 +28,36 @@ def _voice_url_base(voice_name: str) -> str:
     return f"https://huggingface.co/rhasspy/piper-voices/resolve/main/{family}/{locale}/{speaker}/{quality}"
 
 
+def _decode_mp3_bytes(mp3_bytes: bytes) -> Tuple[np.ndarray, int]:
+    """Decodes in-memory MP3 bytes to float32 mono PCM using PyAV (installed with faster-whisper)."""
+    import av
+
+    container = av.open(io.BytesIO(mp3_bytes), format="mp3")
+    chunks = []
+    sample_rate = 24000
+    for frame in container.decode(audio=0):
+        sample_rate = frame.sample_rate or sample_rate
+        arr = frame.to_ndarray()
+        if arr.ndim == 2:
+            arr = arr.mean(axis=0) if arr.shape[0] <= 2 else arr.mean(axis=1)
+        if np.issubdtype(arr.dtype, np.integer):
+            info = np.iinfo(arr.dtype)
+            arr = arr.astype(np.float32) / float(max(abs(info.min), info.max))
+        else:
+            arr = arr.astype(np.float32)
+        chunks.append(arr)
+    container.close()
+    if not chunks:
+        return np.zeros(0, dtype=np.float32), sample_rate
+    return np.concatenate(chunks).astype(np.float32), int(sample_rate)
+
+
 class TTSEngine:
     """
-    100% offline local neural TTS using Piper TTS (default: en_US-amy-medium, set EDITH_TTS_VOICE to change).
-    Downloads the voice ONNX model once from HuggingFace, then runs completely offline on CPU.
+    Bilingual Indian English + Hindi Neural TTS:
+    - Primary (when online): Edge Neural TTS (`en-IN-NeerjaExpressiveNeural` for Indian English,
+      `hi-IN-SwaraNeural` automatically when Hindi Devanagari is detected).
+    - Fallback (100% offline): Local Piper TTS (`en_US-lessac-high`), cached in `backend/models/voices`.
     """
 
     def __init__(
@@ -31,6 +68,7 @@ class TTSEngine:
         self.enabled = True
         self._voice = None
         self._ready = False
+        self._edge_ok = False
         self._queue: queue.Queue[Optional[str]] = queue.Queue()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -81,7 +119,7 @@ class TTSEngine:
                 break
         self._queue.put(cleaned)
 
-    def _ensure_voice_files(self) -> tuple[Path, Path]:
+    def _ensure_voice_files(self) -> Tuple[Path, Path]:
         voice_dir = Path(TTS_VOICE_DIR)
         voice_dir.mkdir(parents=True, exist_ok=True)
         onnx_path = voice_dir / f"{TTS_VOICE_NAME}.onnx"
@@ -99,6 +137,20 @@ class TTSEngine:
         return onnx_path, json_path
 
     def _load_voice(self) -> bool:
+        if TTS_EDGE_ENABLED:
+            try:
+                import edge_tts  # noqa: F401
+                import av  # noqa: F401
+                self._edge_ok = True
+                print(
+                    f"[JARVIS] Neural TTS ready: {TTS_EDGE_VOICE_EN} (EN-IN) + {TTS_EDGE_VOICE_HI} (HI-IN).",
+                    flush=True,
+                )
+            except Exception as exc:
+                self._edge_ok = False
+                print(f"[JARVIS] Edge TTS unavailable ({exc}), using offline Piper only.", flush=True)
+
+        # Always load local Piper voice as 100% offline fallback
         try:
             try:
                 from piper_tts import PiperVoice
@@ -107,19 +159,41 @@ class TTSEngine:
 
             onnx_path, json_path = self._ensure_voice_files()
             self._voice = PiperVoice.load(str(onnx_path), config_path=str(json_path))
-            self._ready = True
-            print(f"[JARVIS] Offline Piper TTS ready ({TTS_VOICE_NAME}).", flush=True)
-            return True
+            print(f"[JARVIS] Offline Piper TTS fallback ready ({TTS_VOICE_NAME}).", flush=True)
         except Exception as exc:
-            print(f"[JARVIS] Piper TTS unavailable: {exc}", flush=True)
-            self._ready = False
-            return False
+            print(f"[JARVIS] Piper TTS fallback unavailable: {exc}", flush=True)
+            self._voice = None
 
-    def _synthesize_to_pcm(self, text: str) -> tuple[np.ndarray, int]:
-        """Synthesizes text to float32 mono audio + sample rate (supports both Piper API versions)."""
+        self._ready = bool(self._edge_ok or self._voice is not None)
+        return self._ready
+
+    def _synthesize_edge_pcm(self, text: str) -> Optional[Tuple[np.ndarray, int]]:
+        if not self._edge_ok:
+            return None
+        voice = TTS_EDGE_VOICE_HI if _DEVANAGARI_RE.search(text) else TTS_EDGE_VOICE_EN
+
+        async def _fetch() -> bytes:
+            import edge_tts
+
+            comm = edge_tts.Communicate(text, voice=voice, rate="+5%")
+            buf = bytearray()
+            async for chunk in comm.stream():
+                if chunk.get("type") == "audio":
+                    buf.extend(chunk["data"])
+            return bytes(buf)
+
+        try:
+            mp3_bytes = asyncio.run(asyncio.wait_for(_fetch(), timeout=6.0))
+            if not mp3_bytes:
+                return None
+            return _decode_mp3_bytes(mp3_bytes)
+        except Exception as exc:
+            print(f"[JARVIS] Edge TTS fallback to Piper ({exc})", flush=True)
+            return None
+
+    def _synthesize_piper_pcm(self, text: str) -> Tuple[np.ndarray, int]:
+        """Synthesizes text via offline Piper TTS (supports both Piper API versions)."""
         sample_rate = getattr(getattr(self._voice, "config", None), "sample_rate", 22050)
-
-        # Piper >= 1.3 returns AudioChunk objects from .synthesize()
         chunks = []
         for item in self._voice.synthesize(text):
             if hasattr(item, "audio_int16_bytes"):
@@ -137,9 +211,21 @@ class TTSEngine:
 
         if not chunks:
             return np.zeros(0, dtype=np.float32), sample_rate
-
         pcm = np.concatenate(chunks).astype(np.float32) / 32768.0
         return pcm, int(sample_rate)
+
+    def _synthesize_to_pcm(self, text: str) -> Tuple[np.ndarray, int]:
+        # Keep local Piper (en_US-lessac-high) for English; use hi-IN-SwaraNeural for Hindi Devanagari
+        if _DEVANAGARI_RE.search(text):
+            edge_res = self._synthesize_edge_pcm(text)
+            if edge_res is not None and edge_res[0].size > 0:
+                return edge_res
+        if self._voice is not None:
+            return self._synthesize_piper_pcm(text)
+        edge_res = self._synthesize_edge_pcm(text)
+        if edge_res is not None and edge_res[0].size > 0:
+            return edge_res
+        return np.zeros(0, dtype=np.float32), 22050
 
     def _worker(self) -> None:
         self._load_voice()
