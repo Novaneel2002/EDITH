@@ -24,7 +24,7 @@ WHISPER_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mo
 TTS_EDGE_ENABLED = os.environ.get("EDITH_EDGE_TTS", "1").strip().lower() not in ("0", "false", "no")
 TTS_EDGE_VOICE_EN = os.environ.get("EDITH_EDGE_VOICE_EN", "en-IN-NeerjaExpressiveNeural")
 TTS_EDGE_VOICE_HI = os.environ.get("EDITH_EDGE_VOICE_HI", "hi-IN-SwaraNeural")
-TTS_VOICE_NAME = os.environ.get("EDITH_TTS_VOICE", "en_US-lessac-high")
+TTS_VOICE_NAME = os.environ.get("EDITH_TTS_VOICE", "en_US-lessac-medium")
 TTS_VOICE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "voices")
 
 # Wake word: detected via Whisper transcript + learned aliases/voiceprint (see voice_profile.py)

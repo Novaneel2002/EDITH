@@ -69,6 +69,7 @@ class TTSEngine:
         self._voice = None
         self._ready = False
         self._edge_ok = False
+        self._cancel_flag = threading.Event()
         self._queue: queue.Queue[Optional[str]] = queue.Queue()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -95,6 +96,7 @@ class TTSEngine:
 
     def cancel(self) -> None:
         """Drops queued speech and stops any currently playing audio."""
+        self._cancel_flag.set()
         while not self._queue.empty():
             try:
                 self._queue.get_nowait()
@@ -111,7 +113,8 @@ class TTSEngine:
         cleaned = text.strip().replace("...", ".")
         if not cleaned:
             return
-        # Keep only the latest spoken line if a queue builds up
+        # Cancel any stale speech and queue only the latest line
+        self._cancel_flag.clear()
         while not self._queue.empty():
             try:
                 self._queue.get_nowait()
@@ -227,6 +230,12 @@ class TTSEngine:
             return edge_res
         return np.zeros(0, dtype=np.float32), 22050
 
+    @staticmethod
+    def _split_sentences(text: str) -> list[str]:
+        """Splits multi-sentence replies so the first sentence starts speaking immediately."""
+        parts = [p.strip() for p in re.split(r"(?<=[.!?।])\s+", text) if p.strip()]
+        return parts or [text]
+
     def _worker(self) -> None:
         self._load_voice()
 
@@ -243,14 +252,24 @@ class TTSEngine:
             if not self._ready and not self._load_voice():
                 continue
 
+            speaking_started = False
             try:
-                if self.on_speaking:
-                    self.on_speaking(True)
-                pcm, sr = self._synthesize_to_pcm(text)
-                if pcm.size > 0:
-                    sd.play(pcm, samplerate=sr, blocking=True)
+                self._cancel_flag.clear()
+                sentences = self._split_sentences(text)
+                for sent in sentences:
+                    if self._cancel_flag.is_set() or self._stop_event.is_set() or not self.enabled:
+                        break
+                    # Synthesize BEFORE muting the mic so the mic is never blocked during synthesis
+                    pcm, sr = self._synthesize_to_pcm(sent)
+                    if self._cancel_flag.is_set() or self._stop_event.is_set() or not self.enabled:
+                        break
+                    if pcm.size > 0:
+                        if not speaking_started and self.on_speaking:
+                            self.on_speaking(True)
+                            speaking_started = True
+                        sd.play(pcm, samplerate=sr, blocking=True)
             except Exception as exc:
                 print(f"[JARVIS] TTS playback error: {exc}", flush=True)
             finally:
-                if self.on_speaking:
+                if speaking_started and self.on_speaking:
                     self.on_speaking(False)

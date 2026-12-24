@@ -435,40 +435,44 @@ class AudioEngine:
                         f32 = chunk.astype(np.float32) / 32768.0
                         rms = float(np.sqrt(np.mean(f32 * f32)) + 1e-8)
                         base_thresh = self.profile.get_rms_threshold()
-                        # Adaptive threshold so steady background music / fan noise doesn't
-                        # permanently hold wake_speaking=True and block wake detection.
-                        wake_rms_thresh = max(base_thresh, min(0.06, ambient_rms * 1.75))
+                        # Start threshold vs lower hysteresis "keep speaking" threshold so softer
+                        # syllables mid-sentence NEVER falsely count as silence.
+                        start_thresh = max(base_thresh, min(0.05, ambient_rms * 1.75))
+                        active_thresh = start_thresh * 0.65 if wake_speaking else start_thresh
 
-                        if rms >= wake_rms_thresh:
+                        if rms >= active_thresh:
                             if not wake_speaking and pre_roll:
                                 wake_frames.extend(pre_roll)
                                 pre_roll.clear()
                             wake_speaking = True
                             wake_silence_chunks = 0
                             wake_frames.append(chunk)
-                            # Slowly adapt noise floor upward if sound is continuous (e.g. Spotify playing)
-                            ambient_rms = 0.992 * ambient_rms + 0.008 * rms
-                            if len(wake_frames) >= self._WAKE_MAX_FRAMES:
+                            if self._active_session:
+                                self._emit_level(min(1.0, rms / 0.12))
+                            max_frames = 160 if self._active_session else self._WAKE_MAX_FRAMES  # ~12.8s in active chat
+                            if len(wake_frames) >= max_frames:
                                 captured = list(wake_frames)
                                 wake_frames = wake_frames[-self._WAKE_OVERLAP_FRAMES :]
                                 wake_speaking = False
+                                self._emit_level(0.0)
                                 self._process_wake_candidate(captured, audio_q)
                         else:
-                            # Track quiet room noise floor
-                            ambient_rms = 0.95 * ambient_rms + 0.05 * rms
-                            if wake_speaking:
+                            if not wake_speaking:
+                                # Only adapt room noise floor while NOT speaking (never climb during user's sentence!)
+                                ambient_rms = 0.95 * ambient_rms + 0.05 * rms
+                                pre_roll.append(chunk)
+                            else:
                                 wake_frames.append(chunk)
                                 wake_silence_chunks += 1
-                                # Wait slightly longer (~1.04s) in active mode so multi-word commands aren't cut off
-                                needed_silence = 13 if self._active_session else 8
+                                # Wait ~1.6s of real silence in active chat (0.8s in standby) before cutting off
+                                needed_silence = 20 if self._active_session else 10
                                 if wake_silence_chunks >= needed_silence:
                                     captured = list(wake_frames)
                                     wake_frames.clear()
                                     wake_speaking = False
                                     wake_silence_chunks = 0
+                                    self._emit_level(0.0)
                                     self._process_wake_candidate(captured, audio_q)
-                            else:
-                                pre_roll.append(chunk)
             except Exception as exc:
                 self._emit_state("error", {"detail": f"Microphone error: {exc}"})
                 time.sleep(2.0)

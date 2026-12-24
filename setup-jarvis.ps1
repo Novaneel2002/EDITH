@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Stop"
 $Root = $PSScriptRoot
 $BackendDir = Join-Path $Root "backend"
 $VenvDir = Join-Path $BackendDir ".venv"
@@ -8,7 +8,7 @@ $StartScript = Join-Path $Root "start-jarvis.ps1"
 $SpotifyScript = Join-Path $Root "setup-spotify.ps1"
 
 $WhisperModel = if ($env:JARVIS_WHISPER_MODEL) { $env:JARVIS_WHISPER_MODEL } else { "small" }
-$TtsVoice     = if ($env:EDITH_TTS_VOICE)      { $env:EDITH_TTS_VOICE }      else { "en_US-lessac-high" }
+$TtsVoice     = if ($env:EDITH_TTS_VOICE)      { $env:EDITH_TTS_VOICE }      else { "en_US-lessac-medium" }
 $LlmModel     = if ($env:JARVIS_LLM_MODEL)     { $env:JARVIS_LLM_MODEL }     else { "qwen2.5:3b" }
 $OllamaUrl    = if ($env:JARVIS_OLLAMA_URL)    { $env:JARVIS_OLLAMA_URL.TrimEnd("/") } else { "http://127.0.0.1:11434" }
 
