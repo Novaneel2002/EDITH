@@ -1,0 +1,21 @@
+{
+  "name": "Your Full Name",
+  "nickname": "Your Nickname",
+  "email": "you@example.com",
+  "location": "Your City",
+  "handles": {
+    "instagram": "your_instagram_handle",
+    "facebook": "your_facebook_handle",
+    "github": "your_github_username",
+    "twitter": "your_x_handle",
+    "linkedin": "your_linkedin_slug",
+    "youtube": "your_youtube_handle"
+  },
+  "contacts": {
+    "friend_name": {
+      "instagram": "friend_ig_handle",
+      "email": "friend@example.com"
+    }
+  },
+  "notes": "Any extra details you want E.D.I.T.H. to know when drafting emails or replying."
+}

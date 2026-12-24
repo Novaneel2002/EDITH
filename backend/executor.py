@@ -12,6 +12,7 @@ from app_index import AppIndex
 from config import DANGEROUS_COMMAND_PATTERNS, SAFE_COMMANDS
 from media_controller import SpotifyController, YouTubeController
 from screen_context import analyze_screen, extract_and_open_screen_link, navigate_in_tab
+from user_profile import get_my_profile_url, resolve_contact_handle
 from web_answer import answer_from_web
 
 # Windows virtual key codes for media & volume fallback
@@ -221,6 +222,11 @@ class CommandExecutor:
                     str(args.get("username", "")),
                     new_tab=bool(args.get("new_tab", True)),
                 )
+            if tool_name == "open_my_profile":
+                return self.open_my_profile(
+                    str(args.get("platform", "instagram")),
+                    new_tab=bool(args.get("new_tab", True)),
+                )
             if tool_name == "read_screen":
                 return self.read_screen(str(args.get("question", "")))
             if tool_name == "open_screen_link":
@@ -259,12 +265,31 @@ class CommandExecutor:
             return self.youtube.search(query, new_tab=new_tab)
         return self.youtube.play(query, new_tab=new_tab)
 
+    def open_my_profile(self, platform: str = "instagram", new_tab: bool = True) -> Dict[str, Any]:
+        p = (platform or "instagram").strip().lower()
+        url = get_my_profile_url(p)
+        if not url:
+            return {
+                "ok": False,
+                "action_label": f"No {p.title()} handle saved",
+                "detail": f"Add your {p} handle in backend/models/user_profile.json first.",
+            }
+        if new_tab or not navigate_in_tab(url, target_site=p, new_tab=False):
+            webbrowser.open_new_tab(url)
+        return {
+            "ok": True,
+            "action_label": f"Opening your {p.title()} profile",
+            "detail": url,
+        }
+
     def instagram_profile(self, username: str, new_tab: bool = True) -> Dict[str, Any]:
         raw = (username or "").strip()
         cleaned = re.sub(r"\b(?:instagram|insta|profile|account|page)\b", "", raw, flags=re.IGNORECASE)
         cleaned = re.sub(r"'s\b", "", cleaned, flags=re.IGNORECASE)
         cleaned = cleaned.strip().lstrip("@").strip(" /.")
-        handle = re.sub(r"\s+", "", cleaned).lower()
+        # Check saved contacts in user_profile.json first for exact handle resolution
+        saved = resolve_contact_handle(cleaned, "instagram")
+        handle = saved if saved else re.sub(r"\s+", "", cleaned).lower()
         if not handle:
             url = "https://www.instagram.com/"
             if new_tab or not navigate_in_tab(url, target_site="instagram", new_tab=False):

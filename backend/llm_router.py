@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from config import OLLAMA_KEEP_ALIVE, OLLAMA_MODEL, OLLAMA_URL
+from user_profile import format_profile_for_llm
 
 _USER_PROFILE = os.environ.get("USERPROFILE", r"C:\Users\User")
 _DESKTOP_DIR = os.path.join(_USER_PROFILE, "Desktop")
@@ -153,6 +154,14 @@ def _fast_route(user_text: str, screen_ctx: Optional[Dict[str, Any]] = None) -> 
     if m:
         return {"type": "tool_call", "tool_name": "youtube_control", "tool_args": {"action": "play", "query": m.group(1).strip(), "new_tab": wants_new_tab}}
 
+    # Open the user's OWN profile from gitignored backend/models/user_profile.json
+    m_my_prof = re.match(
+        r"^(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?(?:open|show|go\s+to)\s+my\s+(instagram|insta|facebook|fb|github|twitter|x|linkedin|youtube)(?:\s+(?:profile|account|page|channel))?$",
+        low,
+    )
+    if m_my_prof:
+        return {"type": "tool_call", "tool_name": "open_my_profile", "tool_args": {"platform": m_my_prof.group(1), "new_tab": wants_new_tab}}
+
     # Direct Instagram profile commands (both single handles and "open instagram profile <name>")
     m = re.match(
         r"^(?:please\s+)?(?:open|go\s+to|show)\s+(?:@)?([a-z0-9._]{2,30})(?:'s)?\s+(?:instagram\s+)?(?:profile|account|page)(?:\s+on\s+instagram)?$",
@@ -289,9 +298,9 @@ def _fast_route(user_text: str, screen_ctx: Optional[Dict[str, Any]] = None) -> 
             return {"type": "tool_call", "tool_name": "web_search", "tool_args": {"query": m.group(1).strip()}}
 
     # Factual / theoretical / knowledge questions -> answer in 1 accurate paragraph from the web
-    # (Skip self/personal/screen/media questions so casual chat and screen vision stay untouched)
+    # (Skip personal/self/user-profile/screen/media questions so casual chat & user_profile.json answer them)
     if (
-        not re.search(r"\b(?:you|your|yourself|my\s+screen|this\s+screen|this\s+error|playing)\b", low)
+        not re.search(r"\b(?:you|your|yourself|my|me|mine|i|my\s+screen|this\s+screen|this\s+error|playing)\b", low)
         and re.match(
             r"^(?:can\s+you\s+)?(?:"
             r"explain|define|tell\s+me\s+about|"
@@ -415,6 +424,7 @@ _TOOL_NAMES = {
     "answer_from_web",
     "youtube_control",
     "instagram_profile",
+    "open_my_profile",
     "spotify_control",
     "system_control",
     "read_screen",
@@ -597,6 +607,28 @@ TOOLS: List[Dict[str, Any]] = [
                     },
                 },
                 "required": ["action", "query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "open_my_profile",
+            "description": "Open the user's OWN social/developer profile using their saved handle from user_profile.json (supports instagram, facebook, github, twitter, linkedin, youtube).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "platform": {
+                        "type": "string",
+                        "enum": ["instagram", "facebook", "github", "twitter", "linkedin", "youtube"],
+                        "description": "Platform whose saved profile to open.",
+                    },
+                    "new_tab": {
+                        "type": "boolean",
+                        "description": "Default true (opens a new tab).",
+                    },
+                },
+                "required": ["platform"],
             },
         },
     },
@@ -850,8 +882,10 @@ class LocalLLMRouter:
 
         # Purely conversational / playful / casual input (no desktop action words):
         # skip `tools` and use higher temperature so 3B stays cute, witty, and never misfires a tool!
+        user_info = format_profile_for_llm()
         if not _ACTION_HINT_RE.search(low):
-            chat_messages = [{"role": "system", "content": CHAT_SYSTEM_PROMPT}]
+            chat_sys = CHAT_SYSTEM_PROMPT + (f" User details: {user_info}." if user_info else "")
+            chat_messages = [{"role": "system", "content": chat_sys}]
             if self.session_active and self._memory:
                 chat_messages.append({"role": "user", "content": "[Current session chat: " + " | ".join(self._memory[-6:]) + "]\n" + user_text})
             else:
@@ -875,6 +909,8 @@ class LocalLLMRouter:
 
         # Live active-window context + current active session context (wiped automatically on Standby)
         ctx_parts = []
+        if user_info:
+            ctx_parts.append(f"User profile: {user_info}")
         if screen_ctx and screen_ctx.get("title"):
             site_note = f", site={screen_ctx['site']}" if screen_ctx.get("site") else ""
             ctx_parts.append(f"Active window: '{screen_ctx['title']}' ({screen_ctx.get('process', '')}{site_note})")
