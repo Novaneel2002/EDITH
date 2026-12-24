@@ -1,0 +1,30 @@
+# Python & virtual environment
+backend/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Secrets & local credentials (NEVER commit)
+.env
+backend/.env
+backend/.env.*
+!backend/.env.example
+
+# Local cached models, voiceprints, OAuth tokens & pinned playlists
+backend/models/
+*.onnx
+*.onnx.json
+*.part
+*.tmp
+
+# Runtime logs
+logs/
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
