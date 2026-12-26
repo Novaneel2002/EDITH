@@ -28,6 +28,7 @@ from PySide6.QtGui import (
     QConicalGradient,
     QFont,
     QIcon,
+    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
@@ -51,17 +52,20 @@ from PySide6.QtWidgets import (
 WS_URI = "ws://127.0.0.1:8765"
 
 STATE_COLORS = {
-    "initializing": QColor("#38BDF8"),
-    "idle": QColor("#00E5FF"),
-    "active": QColor("#22D3EE"),
-    "listening": QColor("#4DFAFF"),
-    "thinking": QColor("#FFB800"),
-    "executing": QColor("#FFB800"),
-    "done": QColor("#00F5A0"),
-    "confirm": QColor("#FF9F1C"),
-    "error": QColor("#FF4B5C"),
-    "muted": QColor("#64748B"),
+    "initializing": QColor("#3B82F6"),  # Spider-Blue
+    "idle": QColor("#EF4444"),          # Spider-Red
+    "active": QColor("#EF4444"),        # Spider-Red
+    "listening": QColor("#38BDF8"),     # Electric Spidey-Blue
+    "thinking": QColor("#F97316"),      # Spider-Sense Orange-Red
+    "executing": QColor("#F97316"),     # Spider-Sense Orange-Red
+    "done": QColor("#3B82F6"),          # Spider-Blue
+    "confirm": QColor("#F59E0B"),       # Amber
+    "error": QColor("#FF2E4C"),         # Alert Red
+    "muted": QColor("#64748B"),         # Slate
 }
+
+SPIDEY_RED = QColor("#EF4444")
+SPIDEY_BLUE = QColor("#3B82F6")
 
 
 class BackendBridge(QObject):
@@ -151,34 +155,32 @@ class ArcReactorOrb(QWidget):
         self._pulse = 0.0
         self._ripples: list[float] = []  # expanding 0..1 audio/state ripples
         self._ripple_cooldown = 0.0
-        self._cur_r = 56.0
-        self._cur_g = 189.0
-        self._cur_b = 248.0
+        self._cur_r = 239.0
+        self._cur_g = 68.0
+        self._cur_b = 68.0
         self._last_ts = time.perf_counter()
         self._press_pos: Optional[QPoint] = None
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
-        # Lightweight animation: only runs during active/busy states (~18 fps);
-        # completely stopped in idle/muted/done/error so HUD uses ~0% CPU/GPU at rest.
-        self._timer.setInterval(55)
+        # Low-overhead 12 fps circling animation (5x lighter than 60 fps); paused only when muted
+        self._timer.setInterval(83)
         self._timer.start()
 
     def set_state(self, state: str) -> None:
         self._state = state
         target = STATE_COLORS.get(state, STATE_COLORS["idle"])
-        if state in ("listening", "thinking", "executing", "initializing", "active"):
-            self._last_ts = time.perf_counter()
-            if not self._timer.isActive():
-                self._timer.start(55)
-        else:
-            # Snap directly to target color and pause animation timer (0% idle GPU/CPU)
+        if state == "muted":
             self._timer.stop()
             self._cur_r = float(target.red())
             self._cur_g = float(target.green())
             self._cur_b = float(target.blue())
             self._smooth_level = 0.0
             self._level = 0.0
+        else:
+            self._last_ts = time.perf_counter()
+            if not self._timer.isActive():
+                self._timer.start(83)
         self.update()
 
     def set_level(self, level: float) -> None:
@@ -199,7 +201,7 @@ class ArcReactorOrb(QWidget):
 
     def _tick(self) -> None:
         now = time.perf_counter()
-        dt = min(0.12, max(0.001, now - self._last_ts))
+        dt = min(0.15, max(0.001, now - self._last_ts))
         self._last_ts = now
 
         # Smooth audio level (fast attack, silky decay)
@@ -226,6 +228,7 @@ class ArcReactorOrb(QWidget):
 
         self._angle1 = (self._angle1 + self._cur_speed * dt) % 360.0
         self._angle2 = (self._angle2 - self._cur_speed * 1.35 * dt) % 360.0
+        self._sweep_angle = (self._sweep_angle + 220.0 * dt) % 360.0
 
         pulse_rate = 4.5 if self._state == "listening" else (3.2 if self._state in ("thinking", "executing", "initializing") else 1.8)
         self._pulse = (self._pulse + pulse_rate * dt) % (2 * math.pi)
@@ -252,7 +255,22 @@ class ArcReactorOrb(QWidget):
         painter.setPen(Qt.NoPen)
         painter.drawEllipse(QPointF(cx, cy), glow_r, glow_r)
 
-        # Outer segmented Arc-Reactor ring
+        # Holographic radar sweep during thinking / executing / initializing
+        if self._state in ("thinking", "executing", "initializing"):
+            sweep_r = 32.0
+            con = QConicalGradient(QPointF(cx, cy), self._sweep_angle)
+            c_head = QColor(color)
+            c_head.setAlpha(110)
+            c_tail = QColor(color)
+            c_tail.setAlpha(0)
+            con.setColorAt(0.0, c_head)
+            con.setColorAt(0.28, c_tail)
+            con.setColorAt(1.0, c_tail)
+            painter.setBrush(con)
+            painter.setPen(Qt.NoPen)
+            painter.drawEllipse(QPointF(cx, cy), sweep_r, sweep_r)
+
+        # Outer segmented ring (state/Spidey-Red)
         outer_r = 33.0
         outer_rect = QRectF(cx - outer_r, cy - outer_r, outer_r * 2, outer_r * 2)
         pen_outer = QPen(color, 2.8)
@@ -263,11 +281,31 @@ class ArcReactorOrb(QWidget):
             start = int((self._angle1 + seg * 90) * 16)
             painter.drawArc(outer_rect, start, 58 * 16)
 
-        # Inner counter-rotating arc ring
+        # Subtle rotating 8-spoke Spider-Web geometry inside the orb
+        web_c = QColor(SPIDEY_BLUE if self._state != "muted" else color)
+        web_c.setAlpha(95 if self._state != "muted" else 35)
+        painter.setPen(QPen(web_c, 1.0))
+        spokes = 8
+        web_outer = 29.0
+        web_rings = (14.0, 22.5)
+        pts_outer = []
+        for i in range(spokes):
+            ang = math.radians(self._angle2 * 0.45 + i * (360.0 / spokes))
+            ca, sa = math.cos(ang), math.sin(ang)
+            pts_outer.append((ca, sa))
+            painter.drawLine(QPointF(cx + ca * 8.0, cy + sa * 8.0), QPointF(cx + ca * web_outer, cy + sa * web_outer))
+        for rr in web_rings:
+            for i in range(spokes):
+                c1, s1 = pts_outer[i]
+                c2, s2 = pts_outer[(i + 1) % spokes]
+                painter.drawLine(QPointF(cx + c1 * rr, cy + s1 * rr), QPointF(cx + c2 * rr, cy + s2 * rr))
+
+        # Inner counter-rotating Spider-Blue arc ring (flips to Red when listening in Blue)
         inner_r = 21.0 + self._smooth_level * 3.5
         inner_rect = QRectF(cx - inner_r, cy - inner_r, inner_r * 2, inner_r * 2)
-        inner_c = QColor(color)
-        inner_c.setAlpha(210)
+        accent = SPIDEY_RED if self._state in ("listening", "done", "initializing") else SPIDEY_BLUE
+        inner_c = QColor(accent if self._state != "muted" else color)
+        inner_c.setAlpha(215)
         pen_inner = QPen(inner_c, 2.2)
         pen_inner.setCapStyle(Qt.RoundCap)
         painter.setPen(pen_inner)
@@ -288,6 +326,117 @@ class ArcReactorOrb(QWidget):
         painter.drawEllipse(QPointF(cx, cy), core_r, core_r)
 
 
+class SpiderWebPanel(QWidget):
+    """HUD panel with a subtle translucent corner spider-web watermark (0% ongoing FPS cost)."""
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        if w < 60 or h < 60:
+            return
+        # Anchor subtle web in the top-right corner
+        ox, oy = float(w) - 10.0, 10.0
+        max_r = min(155.0, max(95.0, min(w, h) * 0.52))
+        angles = [math.radians(a) for a in (100, 120, 140, 160, 178)]
+
+        red_pen = QPen(QColor(239, 68, 68, 34), 1.0)
+        blue_pen = QPen(QColor(59, 130, 246, 28), 1.0)
+        painter.setPen(red_pen)
+        for ang in angles:
+            painter.drawLine(QPointF(ox, oy), QPointF(ox + math.cos(ang) * max_r, oy + math.sin(ang) * max_r))
+        for idx, frac in enumerate((0.28, 0.52, 0.76, 0.96)):
+            r = max_r * frac
+            painter.setPen(blue_pen if idx % 2 else red_pen)
+            for i in range(len(angles) - 1):
+                a1, a2 = angles[i], angles[i + 1]
+                painter.drawLine(
+                    QPointF(ox + math.cos(a1) * r, oy + math.sin(a1) * r),
+                    QPointF(ox + math.cos(a2) * r, oy + math.sin(a2) * r),
+                )
+
+
+class DockSurface(QWidget):
+    """3D beveled glass capsule/orb surface for the persistent corner dock."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._accent = QColor(SPIDEY_RED)
+        self._hovered = False
+        self._muted = False
+
+    def set_accent(self, color: QColor, muted: bool = False) -> None:
+        self._accent = QColor(color)
+        self._muted = muted
+        self.update()
+
+    def set_hovered(self, hovered: bool) -> None:
+        if self._hovered != hovered:
+            self._hovered = hovered
+            self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        w, h = float(self.width()), float(self.height())
+        if w < 4 or h < 4:
+            return
+        rect = QRectF(1.0, 1.0, w - 2.0, h - 2.0)
+        radius = rect.height() / 2.0
+
+        path = QPainterPath()
+        path.addRoundedRect(rect, radius, radius)
+
+        # 3D domed glass fill (lighter slate-navy highlight top-left, deep navy bottom-right)
+        body_grad = QRadialGradient(QPointF(w * 0.32, h * 0.22), max(w, h) * 0.92)
+        if self._hovered:
+            body_grad.setColorAt(0.0, QColor(34, 46, 82, 246))
+            body_grad.setColorAt(0.55, QColor(15, 21, 44, 246))
+            body_grad.setColorAt(1.0, QColor(7, 10, 24, 250))
+        else:
+            body_grad.setColorAt(0.0, QColor(28, 38, 70, 244))
+            body_grad.setColorAt(0.55, QColor(13, 18, 38, 245))
+            body_grad.setColorAt(1.0, QColor(6, 9, 21, 248))
+
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(body_grad)
+        painter.drawPath(path)
+
+        # Subtle top-half glass sheen
+        painter.save()
+        painter.setClipPath(path)
+        sheen_grad = QLinearGradient(QPointF(0.0, 0.0), QPointF(0.0, h * 0.55))
+        sheen_grad.setColorAt(0.0, QColor(255, 255, 255, 34 if self._hovered else 24))
+        sheen_grad.setColorAt(0.45, QColor(180, 210, 255, 10))
+        sheen_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.setBrush(sheen_grad)
+        painter.drawRect(QRectF(0.0, 0.0, w, h * 0.55))
+        painter.restore()
+
+        # Inner dark bevel groove for crisp edge separation
+        inner_rect = rect.adjusted(2.0, 2.0, -2.0, -2.0)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(0, 0, 0, 145), 1.2))
+        painter.drawRoundedRect(inner_rect, max(1.0, radius - 2.0), max(1.0, radius - 2.0))
+
+        # Top-edge specular rim highlight (makes the orb feel physical over dark backgrounds)
+        spec_rect = rect.adjusted(1.5, 1.5, -1.5, -1.5)
+        spec_grad = QLinearGradient(QPointF(0.0, spec_rect.top()), QPointF(0.0, spec_rect.bottom()))
+        spec_grad.setColorAt(0.0, QColor(255, 255, 255, 95 if self._hovered else 68))
+        spec_grad.setColorAt(0.32, QColor(255, 255, 255, 14))
+        spec_grad.setColorAt(1.0, QColor(255, 255, 255, 0))
+        painter.setPen(QPen(spec_grad, 1.2))
+        painter.drawRoundedRect(spec_rect, max(1.0, radius - 1.5), max(1.0, radius - 1.5))
+
+        # Outer state-colored neon rim
+        rim = QColor(self._accent)
+        rim.setAlpha(130 if self._muted else (245 if self._hovered else 210))
+        painter.setPen(QPen(rim, 2.0))
+        painter.drawRoundedRect(rect, radius, radius)
+
+
 class EdithHUD(QWidget):
     """
     Futuristic Tony Stark-style floating desktop HUD:
@@ -295,6 +444,13 @@ class EdithHUD(QWidget):
     - Always-accessible Mic ON/OFF button to enable/disable 24/7 listening.
     - Smoothly expands on 'Hey Edith' to display live transcript & action status.
     """
+
+    PAD = 24
+    DOCK_H = 102
+    PANEL_GAP = 12
+    COMPACT_SIZE = DOCK_H + 2 * PAD  # 150px (leaves 24px margin on all sides for shadow + glow)
+    ORB_OFFSET = PAD + DOCK_H // 2   # 75px from window edge to orb center
+    SCREEN_MARGIN = 10
 
     def __init__(self, bridge: BackendBridge) -> None:
         super().__init__()
@@ -315,6 +471,7 @@ class EdithHUD(QWidget):
         self._expanded_w: int = 540
         self._anim_mode: Optional[str] = None
         self._anim_params: dict = {}
+        self._hovered: bool = False
 
         self._countdown_timer = QTimer(self)
         self._countdown_timer.timeout.connect(self._update_standby_countdown)
@@ -338,7 +495,7 @@ class EdithHUD(QWidget):
         # ---- Expanded HUD Panel (Hidden in idle standby) ----
         # Positioned explicitly (no top-level QLayout) so transitions never resize
         # the layered window per frame or trigger text reflow / layout fighting.
-        self.panel = QWidget(self)
+        self.panel = SpiderWebPanel(self)
         self.panel.setObjectName("hudPanel")
         self.panel.setAttribute(Qt.WA_StyledBackground, True)
         panel_layout = QVBoxLayout(self.panel)
@@ -427,9 +584,9 @@ class EdithHUD(QWidget):
         # In idle/muted standby, only the circular Arc-Reactor Orb is visible (102x102, radius 51).
         # When active, the dock smoothly stretches into a capsule pill of the exact same height (102px)
         # while the orb stays anchored at the exact same global pixel coordinate.
-        self.dock = QWidget(self)
+        self.dock = DockSurface(self)
         self.dock.setObjectName("hudDock")
-        self.dock.setAttribute(Qt.WA_StyledBackground, True)
+        self.dock.set_accent(STATE_COLORS["initializing"], muted=False)
 
         self.orb = ArcReactorOrb(self.dock)
 
@@ -485,39 +642,38 @@ class EdithHUD(QWidget):
 
         self.setStyleSheet(
             """
-            #hudDock {
-                background-color: rgba(8, 15, 28, 225);
-                border: 1.5px solid rgba(0, 229, 255, 145);
-                border-radius: 51px;
-            }
             #hudPanel {
-                background-color: rgba(7, 13, 25, 238);
-                border: 1.5px solid rgba(0, 229, 255, 165);
+                background-color: qlineargradient(
+                    x1:0, y1:0, x2:0, y2:1,
+                    stop:0 rgba(18, 25, 50, 244),
+                    stop:1 rgba(9, 13, 28, 246)
+                );
+                border: 1.5px solid rgba(239, 68, 68, 205);
                 border-radius: 24px;
             }
             #dockName {
-                color: #E2F8FF;
+                color: #F8FAFC;
                 font-family: 'Segoe UI', 'Consolas', sans-serif;
                 font-size: 18px;
                 font-weight: 700;
                 letter-spacing: 3px;
             }
             #dockSub {
-                color: #00E5FF;
+                color: #60A5FA;
                 font-family: 'Consolas', 'Segoe UI', monospace;
                 font-size: 15px;
                 letter-spacing: 1.5px;
             }
             #hudTitle {
-                color: rgba(0, 229, 255, 200);
+                color: rgba(248, 113, 113, 230);
                 font-family: 'Consolas', monospace;
                 font-size: 15px;
                 font-weight: 700;
                 letter-spacing: 2px;
             }
             #hudBadge {
-                color: #04121F;
-                background-color: #00E5FF;
+                color: #FFFFFF;
+                background-color: #EF4444;
                 border-radius: 10px;
                 padding: 3px 10px;
                 font-family: 'Consolas', monospace;
@@ -525,25 +681,25 @@ class EdithHUD(QWidget):
                 font-weight: 700;
             }
             #hudTranscript {
-                color: #94A3B8;
+                color: #93C5FD;
                 font-family: 'Segoe UI', sans-serif;
                 font-size: 18px;
                 font-style: italic;
             }
             #hudAction {
-                color: #F0FAFF;
+                color: #F8FAFC;
                 font-family: 'Segoe UI', sans-serif;
                 font-size: 21px;
                 font-weight: 600;
             }
             #hudDetail {
-                color: #7DD3FC;
+                color: #60A5FA;
                 font-family: 'Consolas', monospace;
                 font-size: 16px;
             }
             #hudChat {
-                background-color: rgba(12, 24, 44, 185);
-                border: 1px solid rgba(0, 229, 255, 75);
+                background-color: rgba(15, 22, 46, 195);
+                border: 1px solid rgba(59, 130, 246, 110);
                 border-radius: 12px;
                 padding: 8px 10px;
                 color: #E2E8F0;
@@ -551,9 +707,9 @@ class EdithHUD(QWidget):
                 font-size: 14px;
             }
             #btnMicOn {
-                background-color: rgba(0, 229, 255, 42);
-                color: #00F0FF;
-                border: 1.5px solid rgba(0, 229, 255, 200);
+                background-color: rgba(59, 130, 246, 48);
+                color: #93C5FD;
+                border: 1.5px solid rgba(59, 130, 246, 210);
                 border-radius: 18px;
                 padding: 9px 18px;
                 font-family: 'Consolas', monospace;
@@ -562,12 +718,12 @@ class EdithHUD(QWidget):
                 letter-spacing: 1.5px;
             }
             #btnMicOn:hover {
-                background-color: rgba(0, 229, 255, 78);
+                background-color: rgba(59, 130, 246, 90);
             }
             #btnMicOff {
-                background-color: rgba(255, 75, 92, 42);
-                color: #FF6B7A;
-                border: 1.5px solid rgba(255, 75, 92, 190);
+                background-color: rgba(239, 68, 68, 48);
+                color: #FCA5A5;
+                border: 1.5px solid rgba(239, 68, 68, 200);
                 border-radius: 18px;
                 padding: 9px 18px;
                 font-family: 'Consolas', monospace;
@@ -576,12 +732,12 @@ class EdithHUD(QWidget):
                 letter-spacing: 1.5px;
             }
             #btnMicOff:hover {
-                background-color: rgba(255, 75, 92, 80);
+                background-color: rgba(239, 68, 68, 88);
             }
             #btnMini {
-                background-color: rgba(148, 163, 184, 24);
+                background-color: rgba(59, 130, 246, 22);
                 color: #CBD5E1;
-                border: 1.5px solid rgba(148, 163, 184, 90);
+                border: 1.5px solid rgba(148, 163, 184, 95);
                 border-radius: 18px;
                 padding: 9px 14px;
                 font-family: 'Consolas', monospace;
@@ -589,22 +745,22 @@ class EdithHUD(QWidget):
                 font-weight: 700;
             }
             #btnMini:hover {
-                border-color: #00E5FF;
-                color: #00E5FF;
+                border-color: #EF4444;
+                color: #FCA5A5;
             }
             #hudInput {
-                background-color: rgba(15, 23, 42, 210);
-                color: #E2F8FF;
-                border: 1.5px solid rgba(0, 229, 255, 110);
+                background-color: rgba(15, 22, 46, 220);
+                color: #F8FAFC;
+                border: 1.5px solid rgba(59, 130, 246, 140);
                 border-radius: 12px;
                 padding: 9px 14px;
                 font-family: 'Segoe UI', sans-serif;
                 font-size: 18px;
             }
             #btnSend, #btnApprove {
-                background-color: rgba(0, 229, 255, 55);
-                color: #E0FCFF;
-                border: 1.5px solid #00E5FF;
+                background-color: rgba(239, 68, 68, 65);
+                color: #FFF1F2;
+                border: 1.5px solid #EF4444;
                 border-radius: 12px;
                 padding: 9px 18px;
                 font-family: 'Consolas', monospace;
@@ -612,9 +768,9 @@ class EdithHUD(QWidget):
                 font-weight: 700;
             }
             #btnCancel {
-                background-color: rgba(255, 75, 92, 45);
-                color: #FFD1D6;
-                border: 1.5px solid #FF4B5C;
+                background-color: rgba(59, 130, 246, 45);
+                color: #DBEAFE;
+                border: 1.5px solid #3B82F6;
                 border-radius: 12px;
                 padding: 9px 18px;
                 font-family: 'Consolas', monospace;
@@ -642,6 +798,8 @@ class EdithHUD(QWidget):
         if not connected:
             self.lbl_dock_sub.setText("RECONNECTING...")
             self.orb.set_state("initializing")
+            self.dock.set_accent(STATE_COLORS["initializing"], muted=False)
+            self.update()
 
     def toggle_mic(self) -> None:
         self.mic_enabled = not self.mic_enabled
@@ -735,23 +893,25 @@ class EdithHUD(QWidget):
 
         self._update_mic_button()
         self.orb.set_state(state)
+        self.dock.set_accent(STATE_COLORS.get(state, SPIDEY_RED), muted=(state == "muted"))
+        self.update()
 
         badge_map = {
-            "initializing": ("LOADING", "#38BDF8"),
-            "idle": ("STANDBY", "#00E5FF"),
-            "active": ("ACTIVE", "#22D3EE"),
-            "listening": ("LISTENING", "#4DFAFF"),
-            "thinking": ("ANALYZING", "#FFB800"),
-            "executing": ("EXECUTING", "#FFB800"),
-            "done": ("COMPLETE", "#00F5A0"),
-            "confirm": ("CONFIRM", "#FF9F1C"),
-            "error": ("ALERT", "#FF4B5C"),
+            "initializing": ("LOADING", "#3B82F6"),
+            "idle": ("STANDBY", "#EF4444"),
+            "active": ("ACTIVE", "#EF4444"),
+            "listening": ("LISTENING", "#38BDF8"),
+            "thinking": ("ANALYZING", "#F97316"),
+            "executing": ("EXECUTING", "#F97316"),
+            "done": ("COMPLETE", "#3B82F6"),
+            "confirm": ("CONFIRM", "#F59E0B"),
+            "error": ("ALERT", "#FF2E4C"),
             "muted": ("MIC OFF", "#64748B"),
         }
-        badge_text, badge_color = badge_map.get(state, (state.upper(), "#00E5FF"))
+        badge_text, badge_color = badge_map.get(state, (state.upper(), "#EF4444"))
         self.lbl_badge.setText(badge_text)
         self.lbl_badge.setStyleSheet(
-            f"color: #04121F; background-color: {badge_color}; border-radius: 10px; "
+            f"color: #FFFFFF; background-color: {badge_color}; border-radius: 10px; "
             "padding: 3px 10px; font-family: 'Consolas', monospace; font-size: 13px; font-weight: 700;"
         )
 
@@ -773,9 +933,9 @@ class EdithHUD(QWidget):
                 role = item.get("role", "")
                 txt = html.escape(str(item.get("text", "")))
                 if role == "user":
-                    lines.append(f"<div style='margin-bottom:4px;'><span style='color:#38BDF8;font-weight:700;'>You:</span> <span style='color:#CBD5E1;'>{txt}</span></div>")
+                    lines.append(f"<div style='margin-bottom:4px;'><span style='color:#60A5FA;font-weight:700;'>You:</span> <span style='color:#CBD5E1;'>{txt}</span></div>")
                 else:
-                    lines.append(f"<div style='margin-bottom:6px;'><span style='color:#00F5A0;font-weight:700;'>Edith:</span> <span style='color:#F8FAFC;'>{txt}</span></div>")
+                    lines.append(f"<div style='margin-bottom:6px;'><span style='color:#F87171;font-weight:700;'>Edith:</span> <span style='color:#F8FAFC;'>{txt}</span></div>")
             self.chat_view.setHtml("".join(lines))
             self.chat_view.verticalScrollBar().setValue(self.chat_view.verticalScrollBar().maximum())
             self.chat_view.show()
@@ -826,6 +986,106 @@ class EdithHUD(QWidget):
         x = max(0.0, min(1.0, x))
         return x * x * (3.0 - 2.0 * x)
 
+    def _draw_elevation_and_glow(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        radius: float,
+        accent: QColor,
+        opacity: float = 1.0,
+        hovered: bool = False,
+        muted: bool = False,
+    ) -> None:
+        """Paint a soft offset dark drop shadow (for light backgrounds) + colored outer aura (for dark backgrounds)."""
+        if opacity <= 0.01 or rect.width() < 4 or rect.height() < 4:
+            return
+
+        painter.setPen(Qt.NoPen)
+
+        # 1) Dark elevation drop shadow (shifted down slightly for a floating 3D look on bright/colorful areas)
+        dy = 5.0 if hovered else 4.0
+        shadow_boost = 1.15 if hovered else 1.0
+        shadow_layers = (
+            (17.0, 5),
+            (14.0, 8),
+            (11.0, 12),
+            (8.5, 17),
+            (6.0, 23),
+            (4.0, 30),
+            (2.0, 38),
+        )
+        for spread, alpha in shadow_layers:
+            a = min(255, int(round(alpha * opacity * shadow_boost)))
+            if a <= 0:
+                continue
+            painter.setBrush(QColor(0, 0, 0, a))
+            r = rect.adjusted(-spread, -spread + dy, spread, spread + dy)
+            painter.drawRoundedRect(r, radius + spread, radius + spread)
+
+        # 2) State-colored outer ambient aura (lifts the widget cleanly off pure black/dark backgrounds)
+        glow_scale = (0.38 if muted else (1.30 if hovered else 1.0)) * opacity
+        glow_layers = (
+            (14.0, 7),
+            (10.0, 12),
+            (6.5, 19),
+            (3.5, 28),
+            (1.5, 38),
+        )
+        for spread, alpha in glow_layers:
+            a = min(255, int(round(alpha * glow_scale)))
+            if a <= 0:
+                continue
+            c = QColor(accent)
+            c.setAlpha(a)
+            painter.setBrush(c)
+            r = rect.adjusted(-spread, -spread, spread, spread)
+            painter.drawRoundedRect(r, radius + spread, radius + spread)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        accent = STATE_COLORS.get(self.current_state, SPIDEY_RED)
+        muted = self.current_state == "muted"
+
+        # Panel shadow & subtle outer glow when expanded
+        if self.panel.isVisible():
+            panel_op = self._panel_opacity.opacity() if self._panel_opacity.isEnabled() else 1.0
+            self._draw_elevation_and_glow(
+                painter,
+                QRectF(self.panel.geometry()),
+                24.0,
+                accent,
+                opacity=panel_op * 0.85,
+                hovered=False,
+                muted=muted,
+            )
+
+        # Persistent dock / orb shadow & glow
+        if self.dock.isVisible():
+            dock_rect = QRectF(self.dock.geometry())
+            self._draw_elevation_and_glow(
+                painter,
+                dock_rect,
+                dock_rect.height() / 2.0,
+                accent,
+                opacity=1.0,
+                hovered=self._hovered,
+                muted=muted,
+            )
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.dock.set_hovered(True)
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.dock.set_hovered(False)
+        self.update()
+        super().leaveEvent(event)
+
     def _apply_compact_mode(self) -> None:
         self._expand_progress = 0.0
         self._panel_h = 0
@@ -833,7 +1093,7 @@ class EdithHUD(QWidget):
         self.dock_clip.hide()
         self._panel_opacity.setEnabled(False)
         self._details_opacity.setEnabled(False)
-        self.resize(132, 132)
+        self.resize(self.COMPACT_SIZE, self.COMPACT_SIZE)
         self._layout_children(0.0, 0)
 
     def _orb_global_center(self) -> QPoint:
@@ -859,17 +1119,17 @@ class EdithHUD(QWidget):
         return QPoint(x, y)
 
     def _docked_orb_anchor(self, geo: QRect) -> QPoint:
-        margin = 18
+        margin = self.SCREEN_MARGIN
         if self.dock_corner == "left":
-            ax = geo.left() + margin + 66
+            ax = geo.left() + margin + self.ORB_OFFSET
         else:
-            ax = geo.left() + geo.width() - margin - 66
-        ay = geo.top() + geo.height() - margin - 66
+            ax = geo.left() + geo.width() - margin - self.ORB_OFFSET
+        ay = geo.top() + geo.height() - margin - self.ORB_OFFSET
         return QPoint(ax, ay)
 
     def _set_window_geometry_preserving_orb(self, win_w: int, win_h: int, anchor: QPoint, geo: QRect) -> None:
-        orb_local_x = (win_w - 66) if self._open_left else 66
-        orb_local_y = (win_h - 66) if self._open_up else 66
+        orb_local_x = (win_w - self.ORB_OFFSET) if self._open_left else self.ORB_OFFSET
+        orb_local_y = (win_h - self.ORB_OFFSET) if self._open_up else self.ORB_OFFSET
         pos = self._clamp_pos_to_screen(QPoint(anchor.x() - orb_local_x, anchor.y() - orb_local_y), win_w, win_h, geo)
         self.setGeometry(pos.x(), pos.y(), win_w, win_h)
 
@@ -888,14 +1148,14 @@ class EdithHUD(QWidget):
             hfw = layout.heightForWidth(panel_w)
             if hfw > 0:
                 hint_h = max(hint_h, hfw)
-        max_panel_h = max(80, geo.height() - 144)
+        max_panel_h = max(80, geo.height() - (self.COMPACT_SIZE + self.PANEL_GAP))
         return max(60, min(hint_h, max_panel_h))
 
     def _layout_children(self, progress: float, panel_h: int) -> None:
-        pad = 15
+        pad = self.PAD
         outer_pad = 24
-        gap = 12
-        dock_h = 102
+        gap = self.PANEL_GAP
+        dock_h = self.DOCK_H
         orb_size = 84
         orb_pad = 9
         orb_reserve = orb_size + orb_pad + 6  # 99px on the orb side
@@ -958,6 +1218,8 @@ class EdithHUD(QWidget):
                 self.panel.hide()
             self._panel_opacity.setEnabled(False)
 
+        self.update()
+
     def _on_transition_step(self, value: float) -> None:
         p = self._anim_params
         if not p:
@@ -983,7 +1245,7 @@ class EdithHUD(QWidget):
         if mode == "expand":
             if self.expanded:
                 self._expand_progress = 1.0
-                target_win_h = min(geo.height(), 132 + 12 + self._panel_h)
+                target_win_h = min(geo.height(), self.COMPACT_SIZE + self.PANEL_GAP + self._panel_h)
                 if self.width() != self._expanded_w or self.height() != target_win_h:
                     self._set_window_geometry_preserving_orb(self._expanded_w, target_win_h, anchor, geo)
                 self._layout_children(1.0, self._panel_h)
@@ -998,11 +1260,11 @@ class EdithHUD(QWidget):
                 self._compact_anchor = None
                 if not self._custom_pos:
                     target_anchor = self._docked_orb_anchor(geo)
-                self._set_window_geometry_preserving_orb(132, 132, target_anchor, geo)
+                self._set_window_geometry_preserving_orb(self.COMPACT_SIZE, self.COMPACT_SIZE, target_anchor, geo)
                 self._layout_children(0.0, 0)
         elif mode == "resize_panel":
             self._panel_h = p["end_panel_h"]
-            target_win_h = min(geo.height(), 132 + 12 + self._panel_h)
+            target_win_h = min(geo.height(), self.COMPACT_SIZE + self.PANEL_GAP + self._panel_h)
             if self.width() != self._expanded_w or self.height() != target_win_h:
                 self._set_window_geometry_preserving_orb(self._expanded_w, target_win_h, anchor, geo)
             self._layout_children(1.0, self._panel_h)
@@ -1021,8 +1283,8 @@ class EdithHUD(QWidget):
 
         if expand:
             end_w = min(540, max(320, geo.width()))
-            end_panel_h = self._measure_target_panel_height(end_w - 30, geo)
-            end_win_h = min(geo.height(), 132 + 12 + end_panel_h)
+            end_panel_h = self._measure_target_panel_height(end_w - 2 * self.PAD, geo)
+            end_win_h = min(geo.height(), self.COMPACT_SIZE + self.PANEL_GAP + end_panel_h)
 
             if not was_expanded:
                 if self._expand_progress <= 0.001:
@@ -1118,7 +1380,7 @@ class EdithHUD(QWidget):
 
     def _snap_to_corner(self) -> None:
         geo = self._current_screen_geometry(self.frameGeometry().center())
-        margin = 18
+        margin = self.SCREEN_MARGIN
         if self.dock_corner == "left":
             x = geo.left() + margin
         else:
@@ -1155,9 +1417,12 @@ def _create_tray_icon() -> QIcon:
     pix.fill(Qt.transparent)
     p = QPainter(pix)
     p.setRenderHint(QPainter.Antialiasing)
-    p.setPen(QPen(QColor("#00E5FF"), 6))
+    p.setPen(QPen(QColor("#EF4444"), 6))
     p.drawEllipse(10, 10, 44, 44)
-    p.setBrush(QColor("#00E5FF"))
+    p.setPen(QPen(QColor("#3B82F6"), 2))
+    p.drawLine(32, 12, 32, 52)
+    p.drawLine(12, 32, 52, 32)
+    p.setBrush(QColor("#3B82F6"))
     p.setPen(Qt.NoPen)
     p.drawEllipse(22, 22, 20, 20)
     p.end()
