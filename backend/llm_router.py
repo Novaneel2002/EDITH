@@ -278,8 +278,35 @@ def _fast_route(user_text: str, screen_ctx: Optional[Dict[str, Any]] = None) -> 
         return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "media_next"}}
     if re.match(r"^(?:please\s+)?(?:previous|prev|last)\s+(?:track|song)$", low):
         return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "media_prev"}}
-    if re.match(r"^(?:please\s+)?lock(?:\s+(?:my|the))?\s+(?:screen|laptop|pc|computer)$", low):
+    if re.match(
+        r"^(?:please\s+)?lock(?:\s+(?:it|(?:(?:my|the)\s+)?(?:screen|laptop|pc|computer|system|machine|windows)))?$",
+        low,
+    ):
         return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "lock_screen"}}
+    if re.match(
+        r"^(?:please\s+)?(?:"
+        r"sleep(?:\s+(?:my|the))?\s+(?:laptop|pc|computer|system|machine)|"
+        r"put(?:\s+(?:my|the))?\s+(?:laptop|pc|computer|system|machine)\s+(?:to\s+)?sleep|"
+        r"(?:laptop|pc|computer)\s+sleep"
+        r")$",
+        low,
+    ):
+        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "sleep_pc"}}
+    if re.match(
+        r"^(?:please\s+)?hibernate(?:\s+(?:my|the))?(?:\s+(?:laptop|pc|computer|system|machine))?$",
+        low,
+    ):
+        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "hibernate_pc"}}
+    if re.match(
+        r"^(?:please\s+)?(?:shut\s*down|power\s*off|turn\s+off)(?:\s+(?:my|the))?(?:\s+(?:laptop|pc|computer|system|machine))?$",
+        low,
+    ):
+        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "shutdown_pc"}}
+    if re.match(
+        r"^(?:please\s+)?(?:restart|reboot)(?:\s+(?:my|the))?(?:\s+(?:laptop|pc|computer|system|machine))?$",
+        low,
+    ):
+        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "restart_pc"}}
     if re.match(r"^(?:please\s+)?(?:take\s+a\s+)?(?:screenshot|snip)$", low):
         return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "screenshot"}}
     if re.match(r"^(?:please\s+)?(?:(?:check|show)\s+)?(?:my\s+)?(?:system\s+stats|system\s+status|battery(?:\s+status|\s+level)?|cpu\s+usage|ram\s+usage)$", low):
@@ -416,8 +443,16 @@ def _fallback_parse(user_text: str) -> Optional[Dict[str, Any]]:
         return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "media_next"}}
     if has("previous track", "previous song"):
         return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "media_prev"}}
-    if has("lock") and has("screen", "laptop", "pc", "computer"):
+    if has("lock") and (has("screen", "laptop", "pc", "computer", "system", "machine", "windows", "it") or len(low.split()) <= 2):
         return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "lock_screen"}}
+    if has("sleep") and has("laptop", "pc", "computer", "system", "machine"):
+        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "sleep_pc"}}
+    if has("hibernate"):
+        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "hibernate_pc"}}
+    if has("shutdown", "shut down", "power off") or (has("turn off") and has("laptop", "pc", "computer", "system", "machine")):
+        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "shutdown_pc"}}
+    if has("restart", "reboot") and (has("laptop", "pc", "computer", "system", "machine") or len(low.split()) <= 2):
+        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "restart_pc"}}
     if has("screenshot", "snip"):
         return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "screenshot"}}
     if has("battery", "cpu", "ram", "system stats", "system status"):
@@ -502,7 +537,7 @@ Rules:
 - Use instagram_profile ONLY when the user explicitly names a SPECIFIC person, handle, or profile to open (e.g. "open Virat Kohli's profile", "open Marvel Studios on Instagram"). Pass the exact Instagram username/handle if known (e.g. 'virat.kohli', 'cristiano', 'mrbeast', 'marvelstudios'), otherwise the name without spaces. NEVER call instagram_profile when the user just says "open Instagram" (use open_app for that), and NEVER invent a username from the window title or PC username!
 - Use read_screen ONLY when the user explicitly asks about what is on their screen, asks to read/explain an error on screen, or asks to summarize what they are looking at.
 - Use spotify_control when asked to play a song/artist/album/playlist on Spotify, search Spotify, queue a song, pause/resume/next/previous on Spotify, like the current song, toggle shuffle, set Spotify volume, or check what song is playing.
-- Use system_control for system volume, mute, generic media play/pause/next/prev, lock screen, screenshot, or CPU/RAM/battery status.
+- Use system_control for system volume, mute, generic media play/pause/next/prev, lock screen, sleep/hibernate/shutdown/restart laptop (sleep_pc, hibernate_pc, shutdown_pc, restart_pc), screenshot, or CPU/RAM/battery status.
 - Use open_screen_link whenever the user says "open this link", "open that link", or "open the link on my screen". NEVER invent a fake/placeholder URL like example.com with open_url!
 - Use open_url ONLY when the user explicitly names a website or domain (e.g. github.com).
 - Use run_command for PowerShell / command-panel tasks (creating folders, listing files, checking IP, opening folders, etc.). NEVER use placeholder usernames like 'YourUsername' or 'Username' — always use the real paths above.
@@ -742,7 +777,7 @@ TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "system_control",
-            "description": "Control laptop audio, media playback, lock screen, screenshot, or view system stats.",
+            "description": "Control laptop audio, media playback, lock screen, power state (sleep/shutdown/restart laptop), screenshot, or view system stats.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -758,6 +793,10 @@ TOOLS: List[Dict[str, Any]] = [
                             "media_next",
                             "media_prev",
                             "lock_screen",
+                            "sleep_pc",
+                            "hibernate_pc",
+                            "shutdown_pc",
+                            "restart_pc",
                             "screenshot",
                             "system_stats",
                         ],
@@ -794,7 +833,7 @@ TOOLS: List[Dict[str, Any]] = [
 _ACTION_HINT_RE = re.compile(
     r"\b(?:open|launch|start|close|quit|exit|kill|play|pause|resume|stop|skip|next|previous|prev|"
     r"volume|mute|unmute|louder|quieter|search|google|look\s+up|youtube|spotify|instagram|insta|"
-    r"screen|link|url|screenshot|snip|lock|battery|cpu|ram|stats|folder|directory|file|desktop|"
+    r"screen|link|url|screenshot|snip|lock|sleep|hibernate|shutdown|shut\s+down|restart|reboot|power\s+off|battery|cpu|ram|stats|folder|directory|file|desktop|"
     r"downloads|documents|powershell|cmd|command|run|queue|shuffle|like\s+this|now\s+playing|"
     r"chrome|brave|notepad|vscode|vs\s+code|discord|whatsapp|calculator|settings|explorer)\b",
     re.IGNORECASE,

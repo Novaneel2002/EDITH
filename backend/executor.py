@@ -1,7 +1,9 @@
 import ctypes
+from ctypes import wintypes
 import os
 import re
 import subprocess
+import threading
 import urllib.parse
 import webbrowser
 from typing import Any, Dict, Optional, Tuple
@@ -244,6 +246,7 @@ class CommandExecutor:
                 return self.system_control(
                     str(args.get("action", "")),
                     args.get("value"),
+                    confirmed=confirmed,
                 )
             if tool_name == "run_command":
                 return self.run_command(str(args.get("command", "")), confirmed=confirmed)
@@ -456,7 +459,7 @@ class CommandExecutor:
             "detail": "Opened search results in browser.",
         }
 
-    def system_control(self, action: str, value: Optional[Any] = None) -> Dict[str, Any]:
+    def system_control(self, action: str, value: Optional[Any] = None, confirmed: bool = False) -> Dict[str, Any]:
         act = action.strip().lower()
 
         def _int_or(default: int) -> int:
@@ -509,6 +512,88 @@ class CommandExecutor:
         if act == "lock_screen":
             ctypes.windll.user32.LockWorkStation()
             return {"ok": True, "action_label": "Locking workstation...", "detail": ""}
+
+        if act == "sleep_pc":
+            def _do_sleep():
+                try:
+                    # On Modern Standby (S0 Low Power Idle) laptops, turning off the
+                    # display triggers true S0 sleep instead of falling back to Hibernate.
+                    HWND_BROADCAST = 0xFFFF
+                    WM_SYSCOMMAND = 0x0112
+                    SC_MONITORPOWER = 0xF170
+                    MONITOR_OFF = 2
+                    SMTO_ABORTIFHUNG = 0x0002
+                    ctypes.windll.user32.SendMessageTimeoutW(
+                        HWND_BROADCAST,
+                        WM_SYSCOMMAND,
+                        SC_MONITORPOWER,
+                        MONITOR_OFF,
+                        SMTO_ABORTIFHUNG,
+                        1000,
+                        None,
+                    )
+                except Exception:
+                    pass
+
+            t = threading.Timer(1.5, _do_sleep)
+            t.daemon = True
+            t.start()
+            return {"ok": True, "action_label": "Putting laptop to sleep...", "detail": ""}
+
+        if act == "hibernate_pc":
+            def _do_hibernate():
+                try:
+                    powrprof = ctypes.windll.powrprof
+                    powrprof.SetSuspendState.argtypes = [
+                        wintypes.BOOLEAN,
+                        wintypes.BOOLEAN,
+                        wintypes.BOOLEAN,
+                    ]
+                    powrprof.SetSuspendState.restype = wintypes.BOOLEAN
+                    powrprof.SetSuspendState(True, False, False)
+                except Exception:
+                    pass
+
+            t = threading.Timer(1.5, _do_hibernate)
+            t.daemon = True
+            t.start()
+            return {"ok": True, "action_label": "Hibernating laptop...", "detail": ""}
+
+        if act == "shutdown_pc":
+            if not confirmed:
+                return {
+                    "ok": False,
+                    "confirm_required": True,
+                    "tool_name": "system_control",
+                    "tool_args": {"action": "shutdown_pc"},
+                    "action_label": "Confirm Shutdown",
+                    "detail": "Shut down your laptop now? Unsaved work may be lost.",
+                }
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(["shutdown", "/s", "/t", "3"], creationflags=creationflags)
+            return {
+                "ok": True,
+                "action_label": "Shutting down laptop...",
+                "detail": "Shutting down in 3 seconds.",
+            }
+
+        if act == "restart_pc":
+            if not confirmed:
+                return {
+                    "ok": False,
+                    "confirm_required": True,
+                    "tool_name": "system_control",
+                    "tool_args": {"action": "restart_pc"},
+                    "action_label": "Confirm Restart",
+                    "detail": "Restart your laptop now? Unsaved work may be lost.",
+                }
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(["shutdown", "/r", "/t", "3"], creationflags=creationflags)
+            return {
+                "ok": True,
+                "action_label": "Restarting laptop...",
+                "detail": "Restarting in 3 seconds.",
+            }
 
         if act == "system_stats":
             cpu = psutil.cpu_percent(interval=0.2)
