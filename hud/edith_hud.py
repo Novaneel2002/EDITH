@@ -15,9 +15,11 @@ from PySide6.QtCore import (
     QPoint,
     QPointF,
     QPropertyAnimation,
+    QRect,
     QRectF,
     Qt,
     QTimer,
+    QVariantAnimation,
     Signal,
 )
 from PySide6.QtGui import (
@@ -75,7 +77,7 @@ class BackendBridge(QObject):
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._ws = None
         self._stop = False
-        self._thread = threading.Thread(target=self._run, name="jarvis-ws-client", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="edith-ws-client", daemon=True)
 
     def start(self) -> None:
         self._thread.start()
@@ -157,12 +159,26 @@ class ArcReactorOrb(QWidget):
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
-        self._timer.start(16)  # silky ~60 fps with delta-time smoothing
+        # Lightweight animation: only runs during active/busy states (~18 fps);
+        # completely stopped in idle/muted/done/error so HUD uses ~0% CPU/GPU at rest.
+        self._timer.setInterval(55)
+        self._timer.start()
 
     def set_state(self, state: str) -> None:
-        if state != self._state and state in ("listening", "done"):
-            self._ripples.append(0.0)
         self._state = state
+        target = STATE_COLORS.get(state, STATE_COLORS["idle"])
+        if state in ("listening", "thinking", "executing", "initializing", "active"):
+            self._last_ts = time.perf_counter()
+            if not self._timer.isActive():
+                self._timer.start(55)
+        else:
+            # Snap directly to target color and pause animation timer (0% idle GPU/CPU)
+            self._timer.stop()
+            self._cur_r = float(target.red())
+            self._cur_g = float(target.green())
+            self._cur_b = float(target.blue())
+            self._smooth_level = 0.0
+            self._level = 0.0
         self.update()
 
     def set_level(self, level: float) -> None:
@@ -183,7 +199,7 @@ class ArcReactorOrb(QWidget):
 
     def _tick(self) -> None:
         now = time.perf_counter()
-        dt = min(0.05, max(0.001, now - self._last_ts))
+        dt = min(0.12, max(0.001, now - self._last_ts))
         self._last_ts = now
 
         # Smooth audio level (fast attack, silky decay)
@@ -210,17 +226,9 @@ class ArcReactorOrb(QWidget):
 
         self._angle1 = (self._angle1 + self._cur_speed * dt) % 360.0
         self._angle2 = (self._angle2 - self._cur_speed * 1.35 * dt) % 360.0
-        self._sweep_angle = (self._sweep_angle + 220.0 * dt) % 360.0
 
-        pulse_rate = 5.2 if self._state == "listening" else (3.6 if self._state in ("thinking", "executing", "initializing") else 2.0)
+        pulse_rate = 4.5 if self._state == "listening" else (3.2 if self._state in ("thinking", "executing", "initializing") else 1.8)
         self._pulse = (self._pulse + pulse_rate * dt) % (2 * math.pi)
-
-        # Spawn sonar ripples on voice peaks while listening
-        self._ripple_cooldown = max(0.0, self._ripple_cooldown - dt)
-        if self._state == "listening" and self._smooth_level > 0.16 and self._ripple_cooldown <= 0.0:
-            self._ripples.append(0.0)
-            self._ripple_cooldown = 0.28
-        self._ripples = [r + dt * 1.55 for r in self._ripples if r + dt * 1.55 < 1.0]
 
         self.update()
 
@@ -231,47 +239,20 @@ class ArcReactorOrb(QWidget):
         w, h = self.width(), self.height()
         cx, cy = w / 2.0, h / 2.0
         color = QColor(int(self._cur_r), int(self._cur_g), int(self._cur_b))
-        breath = math.sin(self._pulse)
+        breath = math.sin(self._pulse) if self._timer.isActive() else 0.0
 
-        # Ambient radial glow
-        glow_r = 35.0 + self._smooth_level * 6.5 + breath * 2.0
+        # Subtle ambient glow (lightweight single radial gradient)
+        glow_r = 34.0 + self._smooth_level * 5.0
         grad = QRadialGradient(QPointF(cx, cy), glow_r)
         glow_c = QColor(color)
-        glow_c.setAlpha(105 if self._state != "muted" else 30)
+        glow_c.setAlpha(85 if self._state != "muted" else 28)
         grad.setColorAt(0.0, glow_c)
-        mid_c = QColor(color)
-        mid_c.setAlpha(35 if self._state != "muted" else 10)
-        grad.setColorAt(0.55, mid_c)
         grad.setColorAt(1.0, QColor(0, 0, 0, 0))
         painter.setBrush(grad)
         painter.setPen(Qt.NoPen)
         painter.drawEllipse(QPointF(cx, cy), glow_r, glow_r)
 
-        # Expanding sonar ripples (on wake / voice peaks / completion)
-        for rp in self._ripples:
-            rr = 14.0 + rp * 26.0
-            rc = QColor(color)
-            rc.setAlpha(int((1.0 - rp) * (1.0 - rp) * 180))
-            painter.setBrush(Qt.NoBrush)
-            painter.setPen(QPen(rc, 2.0 * (1.0 - rp * 0.6)))
-            painter.drawEllipse(QPointF(cx, cy), rr, rr)
-
-        # Holographic radar sweep during thinking / executing / initializing
-        if self._state in ("thinking", "executing", "initializing"):
-            sweep_r = 32.0
-            con = QConicalGradient(QPointF(cx, cy), self._sweep_angle)
-            c_head = QColor(color)
-            c_head.setAlpha(120)
-            c_tail = QColor(color)
-            c_tail.setAlpha(0)
-            con.setColorAt(0.0, c_head)
-            con.setColorAt(0.28, c_tail)
-            con.setColorAt(1.0, c_tail)
-            painter.setBrush(con)
-            painter.setPen(Qt.NoPen)
-            painter.drawEllipse(QPointF(cx, cy), sweep_r, sweep_r)
-
-        # Outer segmented Arc-Reactor ring (rotating clockwise)
+        # Outer segmented Arc-Reactor ring
         outer_r = 33.0
         outer_rect = QRectF(cx - outer_r, cy - outer_r, outer_r * 2, outer_r * 2)
         pen_outer = QPen(color, 2.8)
@@ -282,24 +263,11 @@ class ArcReactorOrb(QWidget):
             start = int((self._angle1 + seg * 90) * 16)
             painter.drawArc(outer_rect, start, 58 * 16)
 
-        # Subtle precision tick ring
-        tick_c = QColor(color)
-        tick_c.setAlpha(110 if self._state != "muted" else 40)
-        painter.setPen(QPen(tick_c, 1.4, Qt.SolidLine, Qt.RoundCap))
-        for i in range(12):
-            ang = math.radians(self._angle2 * 0.5 + i * 30.0)
-            r1 = 26.5 + self._smooth_level * 2.5
-            r2 = r1 + (3.2 if i % 3 == 0 else 1.8)
-            painter.drawLine(
-                QPointF(cx + math.cos(ang) * r1, cy + math.sin(ang) * r1),
-                QPointF(cx + math.cos(ang) * r2, cy + math.sin(ang) * r2),
-            )
-
         # Inner counter-rotating arc ring
-        inner_r = 21.0 + self._smooth_level * 3.8
+        inner_r = 21.0 + self._smooth_level * 3.5
         inner_rect = QRectF(cx - inner_r, cy - inner_r, inner_r * 2, inner_r * 2)
         inner_c = QColor(color)
-        inner_c.setAlpha(215)
+        inner_c.setAlpha(210)
         pen_inner = QPen(inner_c, 2.2)
         pen_inner.setCapStyle(Qt.RoundCap)
         painter.setPen(pen_inner)
@@ -308,7 +276,7 @@ class ArcReactorOrb(QWidget):
             painter.drawArc(inner_rect, start, 72 * 16)
 
         # Core energy orb
-        core_r = 10.5 + self._smooth_level * 5.5 + (breath * 1.3 if self._state != "muted" else 0.0)
+        core_r = 10.5 + self._smooth_level * 4.5 + (breath * 1.1 if self._state != "muted" else 0.0)
         core_grad = QRadialGradient(QPointF(cx, cy), core_r)
         core_grad.setColorAt(0.0, QColor("#FFFFFF") if self._state != "muted" else QColor("#94A3B8"))
         core_grad.setColorAt(0.45, color)
@@ -320,12 +288,12 @@ class ArcReactorOrb(QWidget):
         painter.drawEllipse(QPointF(cx, cy), core_r, core_r)
 
 
-class JarvisHUD(QWidget):
+class EdithHUD(QWidget):
     """
     Futuristic Tony Stark-style floating desktop HUD:
     - Docked in the bottom-right (or bottom-left) corner of the desktop.
     - Always-accessible Mic ON/OFF button to enable/disable 24/7 listening.
-    - Smoothly expands on 'Hey Jarvis' to display live transcript & action status.
+    - Smoothly expands on 'Hey Edith' to display live transcript & action status.
     """
 
     def __init__(self, bridge: BackendBridge) -> None:
@@ -336,9 +304,17 @@ class JarvisHUD(QWidget):
         self.current_state = "initializing"
         self.expanded = False
         self.dock_corner = "right"  # "right" or "left"
+        self._open_left = True
+        self._open_up = True
         self._drag_offset: Optional[QPoint] = None
         self._custom_pos = False
+        self._compact_anchor: Optional[QPoint] = None
         self._standby_at: float = 0.0
+        self._expand_progress: float = 0.0
+        self._panel_h: int = 0
+        self._expanded_w: int = 540
+        self._anim_mode: Optional[str] = None
+        self._anim_params: dict = {}
 
         self._countdown_timer = QTimer(self)
         self._countdown_timer.timeout.connect(self._update_standby_countdown)
@@ -350,6 +326,8 @@ class JarvisHUD(QWidget):
             | Qt.Tool
         )
         self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(16777215, 16777215)
 
         self._build_ui()
         self._connect_signals()
@@ -357,13 +335,12 @@ class JarvisHUD(QWidget):
         self._snap_to_corner()
 
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
-        root.setContentsMargins(15, 15, 15, 15)
-        root.setSpacing(12)
-
         # ---- Expanded HUD Panel (Hidden in idle standby) ----
+        # Positioned explicitly (no top-level QLayout) so transitions never resize
+        # the layered window per frame or trigger text reflow / layout fighting.
         self.panel = QWidget(self)
         self.panel.setObjectName("hudPanel")
+        self.panel.setAttribute(Qt.WA_StyledBackground, True)
         panel_layout = QVBoxLayout(self.panel)
         panel_layout.setContentsMargins(21, 18, 21, 18)
         panel_layout.setSpacing(9)
@@ -437,74 +414,80 @@ class JarvisHUD(QWidget):
         self.panel.hide()
         self._panel_opacity = QGraphicsOpacityEffect(self.panel)
         self._panel_opacity.setOpacity(0.0)
+        self._panel_opacity.setEnabled(False)
         self.panel.setGraphicsEffect(self._panel_opacity)
-        self._panel_anim = QPropertyAnimation(self._panel_opacity, b"opacity", self)
-        self._panel_anim.setDuration(210)
-        self._panel_anim.setEasingCurve(QEasingCurve.OutCubic)
-        root.addWidget(self.panel)
+
+        self._transition_anim = QVariantAnimation(self)
+        self._transition_anim.setStartValue(0.0)
+        self._transition_anim.setEndValue(1.0)
+        self._transition_anim.valueChanged.connect(self._on_transition_step)
+        self._transition_anim.finished.connect(self._on_transition_finished)
 
         # ---- Persistent Bottom Corner Dock ----
-        # In idle/muted standby, only the circular Arc-Reactor Orb is visible.
-        # Full dock controls + command panel expand automatically when listening/active.
+        # In idle/muted standby, only the circular Arc-Reactor Orb is visible (102x102, radius 51).
+        # When active, the dock smoothly stretches into a capsule pill of the exact same height (102px)
+        # while the orb stays anchored at the exact same global pixel coordinate.
         self.dock = QWidget(self)
-        self.dock.setObjectName("hudDockOrbOnly")
-        self.dock_layout = QHBoxLayout(self.dock)
-        self.dock_layout.setContentsMargins(9, 9, 9, 9)
-        self.dock_layout.setSpacing(12)
+        self.dock.setObjectName("hudDock")
+        self.dock.setAttribute(Qt.WA_StyledBackground, True)
 
         self.orb = ArcReactorOrb(self.dock)
-        self.dock_layout.addWidget(self.orb)
 
-        self.dock_details = QWidget(self.dock)
-        details_layout = QHBoxLayout(self.dock_details)
-        details_layout.setContentsMargins(0, 0, 6, 0)
-        details_layout.setSpacing(12)
+        self.dock_clip = QWidget(self.dock)
+        self.dock_clip.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.dock_clip.hide()
+
+        self.dock_details = QWidget(self.dock_clip)
+        self.dock_details.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._details_opacity = QGraphicsOpacityEffect(self.dock_details)
+        self._details_opacity.setOpacity(0.0)
+        self._details_opacity.setEnabled(False)
+        self.dock_details.setGraphicsEffect(self._details_opacity)
+
+        self.details_layout = QHBoxLayout(self.dock_details)
+        self.details_layout.setContentsMargins(0, 0, 0, 0)
+        self.details_layout.setSpacing(8)
 
         status_col = QVBoxLayout()
-        status_col.setSpacing(1)
+        status_col.setContentsMargins(0, 0, 0, 0)
+        status_col.setSpacing(2)
+        status_col.addStretch()
         self.lbl_dock_name = QLabel("E.D.I.T.H.")
         self.lbl_dock_name.setObjectName("dockName")
         self.lbl_dock_sub = QLabel("CONNECTING...")
         self.lbl_dock_sub.setObjectName("dockSub")
         status_col.addWidget(self.lbl_dock_name)
         status_col.addWidget(self.lbl_dock_sub)
-        details_layout.addLayout(status_col)
-        details_layout.addStretch()
+        status_col.addStretch()
+        self.details_layout.addLayout(status_col)
+        self.details_layout.addStretch()
 
         self.btn_sleep = QPushButton("SLEEP")
         self.btn_sleep.setObjectName("btnMini")
         self.btn_sleep.setToolTip("End active chat & go to Standby (clears context)")
         self.btn_sleep.setCursor(Qt.PointingHandCursor)
         self.btn_sleep.hide()
-        details_layout.addWidget(self.btn_sleep)
+        self.details_layout.addWidget(self.btn_sleep, 0, Qt.AlignVCenter)
 
         self.btn_type = QPushButton("CMD")
         self.btn_type.setObjectName("btnMini")
         self.btn_type.setToolTip("Type a command")
         self.btn_type.setCursor(Qt.PointingHandCursor)
-        details_layout.addWidget(self.btn_type)
+        self.details_layout.addWidget(self.btn_type, 0, Qt.AlignVCenter)
 
         self.btn_mic = QPushButton("MIC ON")
         self.btn_mic.setObjectName("btnMicOn")
-        self.btn_mic.setToolTip("Toggle 24/7 Jarvis microphone listening")
+        self.btn_mic.setToolTip("Toggle 24/7 E.D.I.T.H. microphone listening")
         self.btn_mic.setCursor(Qt.PointingHandCursor)
-        details_layout.addWidget(self.btn_mic)
+        self.details_layout.addWidget(self.btn_mic, 0, Qt.AlignVCenter)
 
-        self.dock_details.hide()
-        self.dock_layout.addWidget(self.dock_details)
-
-        root.addWidget(self.dock, 0, Qt.AlignRight)
+        self.dock.raise_()
 
         self.setStyleSheet(
             """
             #hudDock {
                 background-color: rgba(8, 15, 28, 225);
-                border: 1.5px solid rgba(0, 229, 255, 130);
-                border-radius: 48px;
-            }
-            #hudDockOrbOnly {
-                background-color: rgba(8, 15, 28, 225);
-                border: 1.5px solid rgba(0, 229, 255, 150);
+                border: 1.5px solid rgba(0, 229, 255, 145);
                 border-radius: 51px;
             }
             #hudPanel {
@@ -571,7 +554,7 @@ class JarvisHUD(QWidget):
                 background-color: rgba(0, 229, 255, 42);
                 color: #00F0FF;
                 border: 1.5px solid rgba(0, 229, 255, 200);
-                border-radius: 21px;
+                border-radius: 18px;
                 padding: 9px 18px;
                 font-family: 'Consolas', monospace;
                 font-size: 15px;
@@ -585,7 +568,7 @@ class JarvisHUD(QWidget):
                 background-color: rgba(255, 75, 92, 42);
                 color: #FF6B7A;
                 border: 1.5px solid rgba(255, 75, 92, 190);
-                border-radius: 21px;
+                border-radius: 18px;
                 padding: 9px 18px;
                 font-family: 'Consolas', monospace;
                 font-size: 15px;
@@ -838,68 +821,310 @@ class JarvisHUD(QWidget):
             self.lbl_badge.setText(f"ACTIVE {mins}:{secs:02d}")
             self.lbl_dock_sub.setText(f"ACTIVE · {mins}:{secs:02d}")
 
+    @staticmethod
+    def _smooth_step(x: float) -> float:
+        x = max(0.0, min(1.0, x))
+        return x * x * (3.0 - 2.0 * x)
+
     def _apply_compact_mode(self) -> None:
+        self._expand_progress = 0.0
+        self._panel_h = 0
         self.panel.hide()
-        self.dock_details.hide()
-        self.dock.setObjectName("hudDockOrbOnly")
-        self.dock.style().unpolish(self.dock)
-        self.dock.style().polish(self.dock)
-        self.dock_layout.setContentsMargins(9, 9, 9, 9)
-        self.dock.setFixedSize(102, 102)
-        self.setFixedWidth(132)
-        self.adjustSize()
+        self.dock_clip.hide()
+        self._panel_opacity.setEnabled(False)
+        self._details_opacity.setEnabled(False)
+        self.resize(132, 132)
+        self._layout_children(0.0, 0)
+
+    def _orb_global_center(self) -> QPoint:
+        if self.orb.width() > 0 and self.orb.height() > 0:
+            return self.orb.mapToGlobal(self.orb.rect().center())
+        return self.frameGeometry().center()
+
+    def _current_screen_geometry(self, ref_point: Optional[QPoint] = None) -> QRect:
+        if ref_point is None:
+            ref_point = self._orb_global_center()
+        screen = QApplication.screenAt(ref_point)
+        if screen is None:
+            screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return QRect(0, 0, 1920, 1080)
+        return screen.availableGeometry()
+
+    def _clamp_pos_to_screen(self, pos: QPoint, width: int, height: int, geo: QRect) -> QPoint:
+        max_x = geo.left() + geo.width() - width
+        max_y = geo.top() + geo.height() - height
+        x = geo.left() if max_x < geo.left() else max(geo.left(), min(pos.x(), max_x))
+        y = geo.top() if max_y < geo.top() else max(geo.top(), min(pos.y(), max_y))
+        return QPoint(x, y)
+
+    def _docked_orb_anchor(self, geo: QRect) -> QPoint:
+        margin = 18
+        if self.dock_corner == "left":
+            ax = geo.left() + margin + 66
+        else:
+            ax = geo.left() + geo.width() - margin - 66
+        ay = geo.top() + geo.height() - margin - 66
+        return QPoint(ax, ay)
+
+    def _set_window_geometry_preserving_orb(self, win_w: int, win_h: int, anchor: QPoint, geo: QRect) -> None:
+        orb_local_x = (win_w - 66) if self._open_left else 66
+        orb_local_y = (win_h - 66) if self._open_up else 66
+        pos = self._clamp_pos_to_screen(QPoint(anchor.x() - orb_local_x, anchor.y() - orb_local_y), win_w, win_h, geo)
+        self.setGeometry(pos.x(), pos.y(), win_w, win_h)
+
+    def _measure_target_panel_height(self, panel_w: int, geo: QRect) -> int:
+        layout = self.panel.layout()
+        if layout is None:
+            return 100
+        self.panel.setMinimumWidth(panel_w)
+        self.panel.setMaximumWidth(panel_w)
+        self.panel.setMinimumHeight(0)
+        self.panel.setMaximumHeight(16777215)
+        layout.invalidate()
+        layout.activate()
+        hint_h = max(self.panel.sizeHint().height(), self.panel.minimumSizeHint().height())
+        if layout.hasHeightForWidth():
+            hfw = layout.heightForWidth(panel_w)
+            if hfw > 0:
+                hint_h = max(hint_h, hfw)
+        max_panel_h = max(80, geo.height() - 144)
+        return max(60, min(hint_h, max_panel_h))
+
+    def _layout_children(self, progress: float, panel_h: int) -> None:
+        pad = 15
+        outer_pad = 24
+        gap = 12
+        dock_h = 102
+        orb_size = 84
+        orb_pad = 9
+        orb_reserve = orb_size + orb_pad + 6  # 99px on the orb side
+
+        win_w = self.width()
+        win_h = self.height()
+        expanded_dock_w = max(dock_h, self._expanded_w - 2 * pad)
+        full_details_w = max(0, expanded_dock_w - outer_pad - orb_reserve)
+
+        dock_t = self._smooth_step(min(1.0, progress / 0.78))
+        details_t = self._smooth_step(max(0.0, min(1.0, (progress - 0.14) / 0.66)))
+        panel_t = self._smooth_step(max(0.0, min(1.0, (progress - 0.18) / 0.82)))
+
+        cur_dock_w = int(round(dock_h + (expanded_dock_w - dock_h) * dock_t))
+        dock_x = (win_w - pad - cur_dock_w) if self._open_left else pad
+        dock_y = (win_h - pad - dock_h) if self._open_up else pad
+        self.dock.setGeometry(dock_x, dock_y, cur_dock_w, dock_h)
+
+        orb_x = (cur_dock_w - orb_pad - orb_size) if self._open_left else orb_pad
+        self.orb.setGeometry(orb_x, orb_pad, orb_size, orb_size)
+
+        clip_w = max(0, cur_dock_w - outer_pad - orb_reserve)
+        if clip_w > 0 and details_t > 0.01:
+            clip_x = outer_pad if self._open_left else orb_reserve
+            self.dock_clip.setGeometry(clip_x, 0, clip_w, dock_h)
+            details_x = 0 if self._open_left else (clip_w - full_details_w)
+            self.dock_details.setGeometry(details_x, 0, full_details_w, dock_h)
+            if details_t >= 0.995:
+                self._details_opacity.setEnabled(False)
+            else:
+                self._details_opacity.setEnabled(True)
+                self._details_opacity.setOpacity(details_t)
+            if not self.dock_clip.isVisible():
+                self.dock_clip.show()
+            if not self.dock_details.isVisible():
+                self.dock_details.show()
+        else:
+            if self.dock_clip.isVisible():
+                self.dock_clip.hide()
+            self._details_opacity.setEnabled(False)
+
+        if panel_h > 0 and panel_t > 0.01:
+            slide = int(round((1.0 - panel_t) * 16))
+            panel_x = pad
+            if self._open_up:
+                panel_y = dock_y - gap - panel_h + slide
+            else:
+                panel_y = dock_y + dock_h + gap - slide
+            self.panel.setGeometry(panel_x, panel_y, expanded_dock_w, panel_h)
+            if panel_t >= 0.995:
+                self._panel_opacity.setEnabled(False)
+            else:
+                self._panel_opacity.setEnabled(True)
+                self._panel_opacity.setOpacity(panel_t)
+            if not self.panel.isVisible():
+                self.panel.show()
+            self.dock.raise_()
+        else:
+            if self.panel.isVisible():
+                self.panel.hide()
+            self._panel_opacity.setEnabled(False)
+
+    def _on_transition_step(self, value: float) -> None:
+        p = self._anim_params
+        if not p:
+            return
+        v = float(value)
+        if self._anim_mode == "expand":
+            self._expand_progress = max(0.0, min(1.0, v))
+            self._layout_children(self._expand_progress, self._panel_h)
+        elif self._anim_mode == "resize_panel":
+            cur_h = int(round(p["start_panel_h"] + (p["end_panel_h"] - p["start_panel_h"]) * v))
+            self._panel_h = max(60, cur_h)
+            self._layout_children(1.0, self._panel_h)
+
+    def _on_transition_finished(self) -> None:
+        mode = self._anim_mode
+        p = self._anim_params
+        self._anim_mode = None
+        if not p:
+            return
+        geo = p["geo"]
+        anchor = p["anchor"]
+
+        if mode == "expand":
+            if self.expanded:
+                self._expand_progress = 1.0
+                target_win_h = min(geo.height(), 132 + 12 + self._panel_h)
+                if self.width() != self._expanded_w or self.height() != target_win_h:
+                    self._set_window_geometry_preserving_orb(self._expanded_w, target_win_h, anchor, geo)
+                self._layout_children(1.0, self._panel_h)
+            else:
+                self._expand_progress = 0.0
+                self._panel_h = 0
+                self.panel.hide()
+                self.dock_clip.hide()
+                self._panel_opacity.setEnabled(False)
+                self._details_opacity.setEnabled(False)
+                target_anchor = self._compact_anchor or anchor
+                self._compact_anchor = None
+                if not self._custom_pos:
+                    target_anchor = self._docked_orb_anchor(geo)
+                self._set_window_geometry_preserving_orb(132, 132, target_anchor, geo)
+                self._layout_children(0.0, 0)
+        elif mode == "resize_panel":
+            self._panel_h = p["end_panel_h"]
+            target_win_h = min(geo.height(), 132 + 12 + self._panel_h)
+            if self.width() != self._expanded_w or self.height() != target_win_h:
+                self._set_window_geometry_preserving_orb(self._expanded_w, target_win_h, anchor, geo)
+            self._layout_children(1.0, self._panel_h)
 
     def _set_expanded(self, expand: bool) -> None:
         was_expanded = self.expanded
-        self.expanded = expand
-        self.panel.setVisible(expand)
-        self.dock_details.setVisible(expand)
-        if expand:
-            self.dock.setObjectName("hudDock")
-            self.dock.setMinimumSize(0, 0)
-            self.dock.setMaximumSize(16777215, 16777215)
-            self.dock_layout.setContentsMargins(12, 9, 15, 9)
-            self.setFixedWidth(540)
-            if not was_expanded:
-                self._panel_anim.stop()
-                self._panel_anim.setStartValue(0.0)
-                self._panel_anim.setEndValue(1.0)
-                self._panel_anim.start()
-            else:
-                self._panel_opacity.setOpacity(1.0)
-        else:
-            self._panel_anim.stop()
-            self._panel_opacity.setOpacity(0.0)
-            self.dock.setObjectName("hudDockOrbOnly")
-            self.dock_layout.setContentsMargins(9, 9, 9, 9)
-            self.dock.setFixedSize(102, 102)
-            self.setFixedWidth(132)
-        self.dock.style().unpolish(self.dock)
-        self.dock.style().polish(self.dock)
-        if self.layout() is not None:
-            self.layout().activate()
-        hint = self.sizeHint()
-        self.resize(self.width(), max(hint.height(), self.minimumSizeHint().height()))
+        is_animating = self._transition_anim.state() == QVariantAnimation.Running
+
+        if not was_expanded and not expand and not is_animating and self._expand_progress <= 0.001:
+            return
+
+        anchor = self._orb_global_center()
+        geo = self._current_screen_geometry(anchor)
         if not self._custom_pos:
-            self._snap_to_corner()
+            anchor = self._docked_orb_anchor(geo)
+
+        if expand:
+            end_w = min(540, max(320, geo.width()))
+            end_panel_h = self._measure_target_panel_height(end_w - 30, geo)
+            end_win_h = min(geo.height(), 132 + 12 + end_panel_h)
+
+            if not was_expanded:
+                if self._expand_progress <= 0.001:
+                    self._compact_anchor = anchor
+                    if not self._custom_pos:
+                        self._open_left = self.dock_corner == "right"
+                        self._open_up = True
+                    else:
+                        self._open_left = anchor.x() > geo.center().x()
+                        self._open_up = anchor.y() >= geo.center().y()
+
+                self._transition_anim.stop()
+                self.expanded = True
+                self._expanded_w = end_w
+                self._panel_h = end_panel_h
+
+                # Resize top-level window ONCE before animating so the orb never jitters.
+                self._set_window_geometry_preserving_orb(end_w, end_win_h, anchor, geo)
+                self._layout_children(self._expand_progress, self._panel_h)
+
+                duration_ms = max(90, int(round(300 * (1.0 - self._expand_progress))))
+                self._anim_mode = "expand"
+                self._anim_params = {"anchor": anchor, "geo": geo}
+                self._transition_anim.setStartValue(self._expand_progress)
+                self._transition_anim.setEndValue(1.0)
+                self._transition_anim.setDuration(duration_ms)
+                self._transition_anim.setEasingCurve(QEasingCurve.Linear)
+                self._transition_anim.start()
+                return
+
+            # Already expanded (or mid-expand):
+            if is_animating and self._anim_mode == "expand":
+                # Keep the current expand animation uninterrupted; just update panel target if needed.
+                if abs(end_panel_h - self._panel_h) <= 2 and end_w == self._expanded_w:
+                    return
+                self._expanded_w = end_w
+                self._panel_h = end_panel_h
+                if end_win_h > self.height() or end_w != self.width():
+                    self._set_window_geometry_preserving_orb(end_w, max(self.height(), end_win_h), anchor, geo)
+                self._layout_children(self._expand_progress, self._panel_h)
+                self._anim_params = {"anchor": anchor, "geo": geo}
+                return
+
+            if abs(end_panel_h - self._panel_h) <= 2 and end_w == self._expanded_w and not is_animating:
+                return
+
+            self._transition_anim.stop()
+            start_panel_h = self._panel_h if self._panel_h > 0 else end_panel_h
+            self._expanded_w = end_w
+            needed_win_h = max(self.height(), end_win_h)
+            if self.width() != end_w or self.height() != needed_win_h:
+                self._set_window_geometry_preserving_orb(end_w, needed_win_h, anchor, geo)
+                self._layout_children(1.0, start_panel_h)
+
+            self._anim_mode = "resize_panel"
+            self._anim_params = {
+                "start_panel_h": start_panel_h,
+                "end_panel_h": end_panel_h,
+                "anchor": anchor,
+                "geo": geo,
+            }
+            self._transition_anim.setStartValue(0.0)
+            self._transition_anim.setEndValue(1.0)
+            self._transition_anim.setDuration(200)
+            self._transition_anim.setEasingCurve(QEasingCurve.OutCubic)
+            self._transition_anim.start()
+        else:
+            self._transition_anim.stop()
+            self.expanded = False
+            if self._expand_progress <= 0.001:
+                self._anim_mode = "expand"
+                self._anim_params = {"anchor": anchor, "geo": geo}
+                self._on_transition_finished()
+                return
+
+            duration_ms = max(90, int(round(240 * self._expand_progress)))
+            self._anim_mode = "expand"
+            self._anim_params = {"anchor": anchor, "geo": geo}
+            self._transition_anim.setStartValue(self._expand_progress)
+            self._transition_anim.setEndValue(0.0)
+            self._transition_anim.setDuration(duration_ms)
+            self._transition_anim.setEasingCurve(QEasingCurve.Linear)
+            self._transition_anim.start()
 
     def set_corner(self, corner: str) -> None:
         self.dock_corner = corner
         self._custom_pos = False
+        self._compact_anchor = None
+        self._open_left = corner == "right"
+        self._open_up = True
+        self._layout_children(self._expand_progress, self._panel_h)
         self._snap_to_corner()
 
     def _snap_to_corner(self) -> None:
-        screen = QApplication.primaryScreen()
-        if not screen:
-            return
-        geo = screen.availableGeometry()
+        geo = self._current_screen_geometry(self.frameGeometry().center())
         margin = 18
         if self.dock_corner == "left":
             x = geo.left() + margin
         else:
-            x = geo.right() - self.width() - margin
-        y = geo.bottom() - self.height() - margin
-        self.move(x, y)
+            x = geo.left() + geo.width() - self.width() - margin
+        y = geo.top() + geo.height() - self.height() - margin
+        self.move(self._clamp_pos_to_screen(QPoint(x, y), self.width(), self.height(), geo))
 
     # Allow dragging the HUD smoothly anywhere on the desktop
     def mousePressEvent(self, event) -> None:
@@ -910,11 +1135,18 @@ class JarvisHUD(QWidget):
     def mouseMoveEvent(self, event) -> None:
         if self._drag_offset is not None and (event.buttons() & Qt.LeftButton):
             self._custom_pos = True
+            self._compact_anchor = None
             self.move(event.globalPosition().toPoint() - self._drag_offset)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
+        was_dragging = self._drag_offset is not None
         self._drag_offset = None
+        if was_dragging and self._custom_pos:
+            geo = self._current_screen_geometry(self.frameGeometry().center())
+            clamped = self._clamp_pos_to_screen(self.pos(), self.width(), self.height(), geo)
+            if clamped != self.pos():
+                self.move(clamped)
         super().mouseReleaseEvent(event)
 
 
@@ -937,7 +1169,7 @@ def main() -> None:
     app.setQuitOnLastWindowClosed(False)
 
     bridge = BackendBridge(WS_URI)
-    hud = JarvisHUD(bridge)
+    hud = EdithHUD(bridge)
     hud.show()
     bridge.start()
 

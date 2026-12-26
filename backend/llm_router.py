@@ -8,7 +8,9 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from config import OLLAMA_KEEP_ALIVE, OLLAMA_MODEL, OLLAMA_URL
+from learning_memory import LearningMemory
 from user_profile import format_profile_for_llm
+from voice_profile import load_vocab_names
 
 _USER_PROFILE = os.environ.get("USERPROFILE", r"C:\Users\User")
 _DESKTOP_DIR = os.path.join(_USER_PROFILE, "Desktop")
@@ -143,16 +145,58 @@ def _fast_route(user_text: str, screen_ctx: Optional[Dict[str, Any]] = None) -> 
     ):
         return {"type": "tool_call", "tool_name": "read_screen", "tool_args": {"question": t}}
 
-    # YouTube play / search (explicit)
+    # YouTube play / search (explicit & compound "open youtube and search/play ...")
+    m_yt_open = re.match(
+        r"^(?:please\s+)?(?:open|go\s+to)\s+youtube\s+(?:and\s+)?(?:(search|find|look\s+up|play)\s+)?(?:for\s+)?(.+)$",
+        low,
+    )
+    if m_yt_open:
+        verb = (m_yt_open.group(1) or "play").strip()
+        raw_q = m_yt_open.group(2).strip()
+        wants_play = verb == "play" or bool(re.search(r"\bplay\b", raw_q))
+        # Strip trailing helper instructions like ", play it once you get it" or "and play the first one"
+        clean_q = re.sub(
+            r"[\s,]*(?:\band\s+)?play\s+(?:it|that|the\s+(?:first|top|latest|new)\s+(?:one|video)|one)(?:\s+.*)?$",
+            "",
+            raw_q,
+        ).strip(" ,.")
+        if clean_q:
+            return {
+                "type": "tool_call",
+                "tool_name": "youtube_control",
+                "tool_args": {"action": "play" if wants_play else "search", "query": clean_q, "new_tab": wants_new_tab},
+            }
+
     m = re.match(r"^(?:please\s+)?search\s+(?:on\s+)?youtube\s+(?:for\s+)?(.+)$", low)
     if m:
-        return {"type": "tool_call", "tool_name": "youtube_control", "tool_args": {"action": "search", "query": m.group(1).strip(), "new_tab": wants_new_tab}}
-    m = re.match(r"^(?:please\s+)?search\s+(?:for\s+)?(.+?)\s+on\s+youtube$", low)
+        raw_q = m.group(1).strip()
+        wants_play = bool(re.search(r"\bplay\b", raw_q))
+        clean_q = re.sub(
+            r"[\s,]*(?:\band\s+)?play\s+(?:it|that|the\s+(?:first|top|latest|new)\s+(?:one|video)|one)(?:\s+.*)?$",
+            "",
+            raw_q,
+        ).strip(" ,.")
+        return {"type": "tool_call", "tool_name": "youtube_control", "tool_args": {"action": "play" if wants_play else "search", "query": clean_q or raw_q, "new_tab": wants_new_tab}}
+    m = re.match(r"^(?:please\s+)?search\s+(?:for\s+)?(.+?)\s+on\s+youtube(?:\s*(?:,|and)\s*play\b.*)?$", low)
     if m:
-        return {"type": "tool_call", "tool_name": "youtube_control", "tool_args": {"action": "search", "query": m.group(1).strip(), "new_tab": wants_new_tab}}
+        wants_play = bool(re.search(r"\bplay\b", low))
+        return {"type": "tool_call", "tool_name": "youtube_control", "tool_args": {"action": "play" if wants_play else "search", "query": m.group(1).strip(), "new_tab": wants_new_tab}}
     m = re.match(r"^(?:please\s+)?play\s+(.+?)\s+on\s+youtube$", low)
     if m:
         return {"type": "tool_call", "tool_name": "youtube_control", "tool_args": {"action": "play", "query": m.group(1).strip(), "new_tab": wants_new_tab}}
+
+    # Compound "open spotify and play/search ..."
+    m_sp_open = re.match(
+        r"^(?:please\s+)?(?:open|launch|go\s+to)\s+spotify\s+(?:and\s+)?(play|search|find)\s+(?:for\s+)?(.+)$",
+        low,
+    )
+    if m_sp_open:
+        verb = m_sp_open.group(1).strip()
+        q = m_sp_open.group(2).strip(" ,.")
+        if verb == "play":
+            kind = "playlist" if "playlist" in q else ("album" if "album" in q else "track")
+            return {"type": "tool_call", "tool_name": "spotify_control", "tool_args": {"action": "play", "query": q, "kind": kind}}
+        return {"type": "tool_call", "tool_name": "spotify_control", "tool_args": {"action": "search", "query": q}}
 
     # Open the user's OWN profile from gitignored backend/models/user_profile.json
     m_my_prof = re.match(
@@ -240,40 +284,6 @@ def _fast_route(user_text: str, screen_ctx: Optional[Dict[str, Any]] = None) -> 
         return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "screenshot"}}
     if re.match(r"^(?:please\s+)?(?:(?:check|show)\s+)?(?:my\s+)?(?:system\s+stats|system\s+status|battery(?:\s+status|\s+level)?|cpu\s+usage|ram\s+usage)$", low):
         return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "system_stats"}}
-
-    # Common Hinglish desktop & media commands (<1ms deterministic fast-path)
-    m_hi_sp = re.match(r"^(?:spotify\s+(?:pe|par|mein|me)\s+)(.+?)\s+(?:chalao|chala\s+do|lagao|laga\s+do|play\s+karo)$", low)
-    if m_hi_sp:
-        q = m_hi_sp.group(1).strip()
-        kind = "playlist" if "playlist" in q else ("album" if "album" in q else "track")
-        return {"type": "tool_call", "tool_name": "spotify_control", "tool_args": {"action": "play", "query": q, "kind": kind}}
-    m_hi_yt = re.match(r"^(?:youtube\s+(?:pe|par|mein|me)\s+)(.+?)\s+(?:chalao|chala\s+do|lagao|laga\s+do|play\s+karo)$", low)
-    if m_hi_yt:
-        return {"type": "tool_call", "tool_name": "youtube_control", "tool_args": {"action": "play", "query": m_hi_yt.group(1).strip(), "new_tab": wants_new_tab}}
-    m_hi_yt_s = re.match(r"^(?:youtube\s+(?:pe|par|mein|me)\s+)(.+?)\s+search\s+karo$", low)
-    if m_hi_yt_s:
-        return {"type": "tool_call", "tool_name": "youtube_control", "tool_args": {"action": "search", "query": m_hi_yt_s.group(1).strip(), "new_tab": wants_new_tab}}
-    m_hi_vol = re.match(r"^(?:volume|awaaz|awaz)\s+(\d{1,3})\s*(?:%|percent)?\s*(?:kar\s*do|karo|pe\s+kar\s*do)?$", low)
-    if m_hi_vol:
-        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "volume_set", "value": int(m_hi_vol.group(1))}}
-    if re.match(r"^(?:volume|awaaz|awaz)\s+(?:kam|neeche|slow)\s*(?:karo|kar\s*do)?$", low):
-        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "volume_down"}}
-    if re.match(r"^(?:volume|awaaz|awaz)\s+(?:badhao|badha\s*do|zyada|jyada|tez|up)\s*(?:karo|kar\s*do)?$", low):
-        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "volume_up"}}
-    if re.match(r"^(?:mute\s+kar\s*do|mute\s+karo|awaaz\s+band\s+karo|chup\s+karo)$", low):
-        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "mute"}}
-    if re.match(r"^(?:gaana|gana|music|video)\s+(?:roko|rok\s*do|band\s+karo|pause\s+karo|chala\s*do|resume\s+karo)$", low):
-        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "media_play_pause"}}
-    if re.match(r"^(?:agla|next)\s+(?:gaana|gana)(?:\s+(?:lagao|chalao))?$", low):
-        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "media_next"}}
-    if re.match(r"^(?:pichla|previous)\s+(?:gaana|gana)(?:\s+(?:lagao|chalao))?$", low):
-        return {"type": "tool_call", "tool_name": "system_control", "tool_args": {"action": "media_prev"}}
-    m_hi_open = re.match(r"^([a-z0-9\s.]{2,30}?)\s+(?:kholo|khol\s+do|open\s+karo|open\s+kar\s+do|chalao)$", low)
-    if m_hi_open and len(m_hi_open.group(1).split()) <= 3:
-        return {"type": "tool_call", "tool_name": "open_app", "tool_args": {"app_name": m_hi_open.group(1).strip()}}
-    m_hi_close = re.match(r"^([a-z0-9\s.]{2,30}?)\s+(?:band\s+karo|band\s+kar\s+do|close\s+karo|close\s+kar\s+do)$", low)
-    if m_hi_close and len(m_hi_close.group(1).split()) <= 3:
-        return {"type": "tool_call", "tool_name": "close_app", "tool_args": {"app_name": m_hi_close.group(1).strip()}}
 
     # Single-target open / close (avoid hijacking compound commands, profiles, or folder/file requests)
     if " and " not in low and " then " not in low:
@@ -482,7 +492,8 @@ Rules:
 - Personality: talk like a cute, witty, playful human friend — NEVER stiff, formal, or robotic! Never say "As an AI, I do not have feelings" or "I am ready to assist you with tasks." Be funny, sweet, and natural (e.g. for "are you human?" -> "Nope, I'm made of pure code and good vibes!"; for "do you love someone?" -> "I'm kinda crushing on fast Wi-Fi, not gonna lie!").
 - Keep all text replies short (1-2 casual sentences, max 25 words) with NO emojis (so voice output sounds clean).
 - For casual talk, silly questions, greetings involving another person's name, or general facts you know: DO NOT call web_search or read_screen — just reply directly.
-- Languages: understand English, Hindi, and Hinglish seamlessly. If the user speaks in Hindi, reply in natural conversational Hindi (Devanagari script); if they speak English, reply in English.
+- Language: always reply in natural, casual English.
+- Indian-English STT cleanup: voice transcripts come from an Indian English speaker and may phonetically mishear Indian artist, YouTuber, song, or person names (e.g. 'mother will' or 'madhul virli' -> 'Madhur Virli', 'arijeep singh' -> 'Arijit Singh'). When passing queries/usernames to youtube_control, spotify_control, or instagram_profile, silently fix obvious phonetic mishearings using the known artists/creators list in Context or your knowledge of Indian creators/artists.
 - Whenever a friend's name is mentioned, be extra sweet, friendly, and playful, and address them directly by name!
 - Only use web_search when the user explicitly asks to search/Google/look up something, or asks for live real-time info (today's weather, news, live scores).
 - Always prefer open_app when the user asks to open/launch/start a program, Windows app, or service (e.g. Chrome, Brave, Spotify, VS Code, Instagram, Gmail, Notepad, Settings, Calculator, File Explorer). If the app is not installed locally, open_app automatically opens it in the browser.
@@ -785,8 +796,7 @@ _ACTION_HINT_RE = re.compile(
     r"volume|mute|unmute|louder|quieter|search|google|look\s+up|youtube|spotify|instagram|insta|"
     r"screen|link|url|screenshot|snip|lock|battery|cpu|ram|stats|folder|directory|file|desktop|"
     r"downloads|documents|powershell|cmd|command|run|queue|shuffle|like\s+this|now\s+playing|"
-    r"chrome|brave|notepad|vscode|vs\s+code|discord|whatsapp|calculator|settings|explorer|"
-    r"kholo|khol|band|chalao|chala|lagao|roko|kam|badhao|awaaz|awaz|gaana|gana|agla|pichla)\b",
+    r"chrome|brave|notepad|vscode|vs\s+code|discord|whatsapp|calculator|settings|explorer)\b",
     re.IGNORECASE,
 )
 
@@ -794,7 +804,7 @@ CHAT_SYSTEM_PROMPT = (
     "You are Edith, a cute, warm, funny, super informal human-sounding best friend living on the user's laptop. "
     "Talk casually and playfully like a real friend — NEVER formal, NEVER robotic, NEVER say 'As an AI', "
     "NEVER mention Claude, OpenAI, Anthropic, or Qwen. You are Edith! "
-    "Understand English, Hindi, and Hinglish seamlessly: if the user speaks Hindi, reply in cute, natural Hindi (Devanagari script); if English, reply in English. "
+    "Always reply in natural, casual English. "
     "If a friend's name is mentioned, be extra sweet, playful, and address them directly by name. "
     "Keep every reply super short (1-2 casual sentences, max 25 words) with NO emojis so voice output sounds great."
 )
@@ -805,8 +815,11 @@ class LocalLLMRouter:
 
     def __init__(self) -> None:
         self.client = httpx.AsyncClient(timeout=45.0)
+        self.learning = LearningMemory()
         self.session_active: bool = False
         self._memory: List[str] = []  # lives only for the current Active session; wiped on Standby
+        self._last_user_phrase: str = ""
+        self._pending_correction_for: str = ""
 
     def start_session(self) -> None:
         self.session_active = True
@@ -815,6 +828,8 @@ class LocalLLMRouter:
         """Clears all session context when returning to Standby."""
         self.session_active = False
         self._memory.clear()
+        self._last_user_phrase = ""
+        self._pending_correction_for = ""
 
     def record_turn(self, user_text: str, assistant_text: str) -> None:
         if not self.session_active:
@@ -826,6 +841,24 @@ class LocalLLMRouter:
         entry = f"User: {u} / Edith: {a}" if a else f"User: {u}"
         self._memory.append(entry)
         self._memory = self._memory[-10:]  # keep last 10 turns within the active session
+
+    def record_tool_outcome(
+        self,
+        user_text: str,
+        tool_name: str,
+        tool_args: Dict[str, Any],
+        ok: bool,
+    ) -> None:
+        """Feeds successful executions & explicit corrections into local LearningMemory."""
+        if not ok:
+            return
+        # If this command was a correction ("no I meant ..."), link the previous phrase to it!
+        if self._pending_correction_for:
+            prev = self._pending_correction_for
+            self._pending_correction_for = ""
+            self.learning.record_success(prev, tool_name, tool_args, from_correction=True)
+            print(f"[E.D.I.T.H.] Learned correction: '{prev}' -> {tool_name}({tool_args})", flush=True)
+        self.learning.record_success(user_text, tool_name, tool_args, from_correction=False)
 
     async def check_health(self) -> Dict[str, Any]:
         try:
@@ -876,20 +909,70 @@ class LocalLLMRouter:
                 ]),
             }
 
-        fast = _fast_route(user_text, screen_ctx=screen_ctx)
+        # Explicit memory / preference commands (0% GPU, instant)
+        m_rem = re.match(r"^(?:please\s+)?(?:remember\s+(?:that\s+)?|note\s+that\s+)(.+)$", low)
+        if m_rem:
+            _, msg = self.learning.add_preference(m_rem.group(1))
+            return {"type": "reply", "text": msg}
+        m_always = re.match(r"^(?:please\s+)?(always\s+(?:use|open|play|set|prefer)\s+.+)$", low)
+        if m_always:
+            _, msg = self.learning.add_preference(m_always.group(1))
+            return {"type": "reply", "text": msg}
+        m_forget = re.match(r"^(?:please\s+)?forget\s+(?:about\s+|that\s+)?(.+)$", low)
+        if m_forget:
+            _, msg = self.learning.forget_preference(m_forget.group(1))
+            return {"type": "reply", "text": msg}
+        if re.match(r"^(?:what\s+do\s+you\s+remember|show\s+(?:my\s+)?(?:preferences|memory|memories)|what\s+have\s+you\s+learned)$", low):
+            return {"type": "reply", "text": self.learning.list_summary()}
+
+        # Correction detection ("no, I meant ...", "actually ...", "not that, ..."):
+        # strips the prefix and links the previous phrase to the corrected action once it succeeds.
+        self._pending_correction_for = ""
+        m_corr = re.match(
+            r"^(?:no[\s,]+(?:i\s+meant|meant|do|use|open|play|search)\s+|"
+            r"actually[\s,]+|"
+            r"not\s+that[\s,]+(?:i\s+meant\s+)?|"
+            r"i\s+meant\s+)(.+)$",
+            low,
+        )
+        effective_text = user_text
+        if m_corr and self._last_user_phrase:
+            corrected_body = m_corr.group(1).strip()
+            # Re-attach verb if matched inside "no, open/play/search ..."
+            verb_m = re.match(r"^no[\s,]+(open|play|search|use)\s+", low)
+            if verb_m:
+                corrected_body = f"{verb_m.group(1)} {corrected_body}"
+            if len(corrected_body) >= 3:
+                self._pending_correction_for = self._last_user_phrase
+                effective_text = corrected_body
+                low = re.sub(r"\s+", " ", effective_text.strip().rstrip(".,!? ").lower())
+
+        self._last_user_phrase = user_text.strip()
+
+        fast = _fast_route(effective_text, screen_ctx=screen_ctx)
         if fast is not None:
             return fast
+
+        # Check learned shortcuts & past corrections (<1ms, skips LLM completely!)
+        learned = self.learning.lookup_shortcut(effective_text)
+        if learned is not None:
+            return learned
 
         # Purely conversational / playful / casual input (no desktop action words):
         # skip `tools` and use higher temperature so 3B stays cute, witty, and never misfires a tool!
         user_info = format_profile_for_llm()
+        learned_ctx = self.learning.format_for_llm(effective_text)
         if not _ACTION_HINT_RE.search(low):
-            chat_sys = CHAT_SYSTEM_PROMPT + (f" User details: {user_info}." if user_info else "")
+            chat_sys = CHAT_SYSTEM_PROMPT
+            if user_info:
+                chat_sys += f" User details: {user_info}."
+            if learned_ctx:
+                chat_sys += f" {learned_ctx}."
             chat_messages = [{"role": "system", "content": chat_sys}]
             if self.session_active and self._memory:
-                chat_messages.append({"role": "user", "content": "[Current session chat: " + " | ".join(self._memory[-6:]) + "]\n" + user_text})
+                chat_messages.append({"role": "user", "content": "[Current session chat: " + " | ".join(self._memory[-6:]) + "]\n" + effective_text})
             else:
-                chat_messages.append({"role": "user", "content": user_text})
+                chat_messages.append({"role": "user", "content": effective_text})
             try:
                 resp = await self.client.post(
                     f"{OLLAMA_URL}/api/chat",
@@ -911,6 +994,11 @@ class LocalLLMRouter:
         ctx_parts = []
         if user_info:
             ctx_parts.append(f"User profile: {user_info}")
+        if learned_ctx:
+            ctx_parts.append(learned_ctx)
+        known_names = load_vocab_names(limit=25)
+        if known_names:
+            ctx_parts.append("Known user artists/creators: " + ", ".join(known_names))
         if screen_ctx and screen_ctx.get("title"):
             site_note = f", site={screen_ctx['site']}" if screen_ctx.get("site") else ""
             ctx_parts.append(f"Active window: '{screen_ctx['title']}' ({screen_ctx.get('process', '')}{site_note})")
@@ -920,7 +1008,7 @@ class LocalLLMRouter:
 
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": f"{prefix}{user_text}"},
+            {"role": "user", "content": f"{prefix}{effective_text}"},
         ]
 
         payload = {
@@ -959,7 +1047,7 @@ class LocalLLMRouter:
             reply = content or "Done."
             return {"type": "reply", "text": reply}
         except Exception as exc:
-            print(f"[JARVIS] LLM route failed, using fallback parser: {exc}", flush=True)
+            print(f"[E.D.I.T.H.] LLM route failed, using fallback parser: {exc}", flush=True)
             fallback = _fallback_parse(user_text)
             if fallback is not None:
                 return fallback
@@ -969,4 +1057,5 @@ class LocalLLMRouter:
             }
 
     async def close(self) -> None:
+        self.learning.flush()
         await self.client.aclose()

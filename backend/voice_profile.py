@@ -11,6 +11,137 @@ from config import SAMPLE_RATE
 
 PROFILE_PATH = Path(__file__).resolve().parent / "models" / "edith_voice_profile.json"
 CUSTOM_VOCAB_PATH = Path(__file__).resolve().parent / "models" / "custom_vocab.txt"
+AUTO_VOCAB_PATH = Path(__file__).resolve().parent / "models" / "auto_vocab.json"
+
+_VOCAB_LOCK = threading.Lock()
+_VOCAB_CACHE: Tuple[float, float, List[str]] = (0.0, 0.0, [])
+
+
+def _clean_vocab_name(name: str) -> str:
+    s = re.sub(r"\s+", " ", (name or "").strip())
+    s = re.sub(r"^\(\d+\)\s*", "", s)  # Strip YouTube unread count prefix like "(67) Madhur Virli"
+    s = re.sub(r"\s*-\s*(?:Topic|Official|VEVO|YouTube)$", "", s, flags=re.IGNORECASE).strip()
+    if len(s) < 2 or len(s) > 40:
+        return ""
+    if s.lower() in {"youtube", "spotify", "home", "subscriptions", "shorts", "music", "unknown", "various artists"}:
+        return ""
+    return s
+
+
+def add_auto_vocab(category: str, names: List[str], max_per_category: int = 50) -> int:
+    """Persists auto-learned artist/creator names into backend/models/auto_vocab.json."""
+    cleaned = []
+    for raw in names:
+        c = _clean_vocab_name(str(raw))
+        if c:
+            cleaned.append(c)
+    if not cleaned:
+        return 0
+
+    with _VOCAB_LOCK:
+        data: dict = {}
+        if AUTO_VOCAB_PATH.exists():
+            try:
+                loaded = json.loads(AUTO_VOCAB_PATH.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        existing = [str(x) for x in data.get(category, []) if x]
+        seen = {x.lower() for x in existing}
+        added = 0
+        # Prepend newly heard/played names so recent favorites stay at the front
+        fresh: List[str] = []
+        for c in cleaned:
+            low = c.lower()
+            if low not in seen:
+                seen.add(low)
+                fresh.append(c)
+                added += 1
+        merged = (fresh + existing)[:max_per_category]
+        if added == 0 and len(merged) == len(existing):
+            return 0
+        data[category] = merged
+        try:
+            AUTO_VOCAB_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = AUTO_VOCAB_PATH.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(AUTO_VOCAB_PATH)
+        except Exception:
+            return 0
+        return added
+
+
+def load_vocab_names(limit: int = 80) -> List[str]:
+    """Returns combined custom_vocab.txt + auto_vocab.json names (mtime-cached)."""
+    global _VOCAB_CACHE
+    c_mtime = CUSTOM_VOCAB_PATH.stat().st_mtime if CUSTOM_VOCAB_PATH.exists() else 0.0
+    a_mtime = AUTO_VOCAB_PATH.stat().st_mtime if AUTO_VOCAB_PATH.exists() else 0.0
+    if _VOCAB_CACHE[0] == c_mtime and _VOCAB_CACHE[1] == a_mtime and _VOCAB_CACHE[2]:
+        return _VOCAB_CACHE[2][:limit]
+
+    names: List[str] = []
+    seen: set[str] = set()
+
+    if CUSTOM_VOCAB_PATH.exists():
+        try:
+            for line in CUSTOM_VOCAB_PATH.read_text(encoding="utf-8").splitlines():
+                w = _clean_vocab_name(line)
+                if w and not w.startswith("#") and w.lower() not in seen:
+                    seen.add(w.lower())
+                    names.append(w)
+        except Exception:
+            pass
+
+    if AUTO_VOCAB_PATH.exists():
+        try:
+            data = json.loads(AUTO_VOCAB_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for key in ("spotify_artists", "youtube_channels"):
+                    for item in data.get(key, []):
+                        w = _clean_vocab_name(str(item))
+                        if w and w.lower() not in seen:
+                            seen.add(w.lower())
+                            names.append(w)
+        except Exception:
+            pass
+
+    _VOCAB_CACHE = (c_mtime, a_mtime, names)
+    return names[:limit]
+
+
+def correct_known_names(query: str) -> str:
+    """Fast (<1ms) phonetic/fuzzy repair of known artist/creator names inside a media query."""
+    q = (query or "").strip()
+    if len(q) < 4:
+        return q
+    known = load_vocab_names(limit=80)
+    if not known:
+        return q
+
+    tokens = q.split()
+    low_tokens = [re.sub(r"[^a-z0-9]", "", t.lower()) for t in tokens]
+    if not tokens:
+        return q
+
+    # Check multi-word names first (longest match wins), then single-word names (>= 5 chars)
+    candidates = sorted(known, key=lambda s: (-len(s.split()), -len(s)))
+    for name in candidates:
+        n_words = name.split()
+        k = len(n_words)
+        norm_name = " ".join(re.sub(r"[^a-z0-9]", "", w.lower()) for w in n_words).strip()
+        if len(norm_name) < 5 or k > len(tokens):
+            continue
+        for i in range(len(tokens) - k + 1):
+            span = " ".join(low_tokens[i : i + k]).strip()
+            if not span or span == norm_name:
+                continue
+            ratio = difflib.SequenceMatcher(None, span, norm_name).ratio()
+            threshold = 0.70 if (k >= 2 and len(norm_name) >= 8) else (0.78 if k >= 2 else 0.84)
+            if ratio >= threshold:
+                tokens[i : i + k] = [name]
+                return " ".join(tokens)
+    return q
 
 DEFAULT_WAKE_ALIASES = [
     "hey edith",
@@ -119,7 +250,7 @@ def extract_voice_embedding(audio_f32: np.ndarray, target_frames: int = 16) -> O
     mag = np.abs(np.fft.rfft(frames, n=n_fft)) ** 2
     mel = np.log1p(mag @ _MEL_FB.T)  # (num_frames, 24)
 
-    # Resample time axis to fixed `target_frames` so fast/slow "Hey Jarvis" align
+    # Resample time axis to fixed `target_frames` so fast/slow "Hey Edith" align
     src_idx = np.linspace(0, mel.shape[0] - 1, target_frames)
     resampled = np.empty((target_frames, mel.shape[1]), dtype=np.float32)
     x_orig = np.arange(mel.shape[0])
@@ -138,8 +269,8 @@ def extract_voice_embedding(audio_f32: np.ndarray, target_frames: int = 16) -> O
 class VoiceProfile:
     """
     Continuously learns from the user's voice & commands (100% locally):
-    1. Acoustic templates of how the user says 'Hey Jarvis' (improves wake detection).
-    2. Personalized phonetic aliases for how Whisper transcribes the user's 'Hey Jarvis'.
+    1. Acoustic templates of how the user says 'Hey Edith' (improves wake detection).
+    2. Personalized phonetic aliases for how Whisper transcribes the user's 'Hey Edith'.
     3. Adaptive speaking volume (RMS) so you don't have to shout or over-enunciate.
     4. Vocabulary bias prompt for Whisper (apps & phrases you actually use).
     """
@@ -199,7 +330,7 @@ class VoiceProfile:
             tmp.write_text(json.dumps(payload), encoding="utf-8")
             tmp.replace(self.path)
         except Exception as exc:
-            print(f"[JARVIS] Could not save voice profile: {exc}", flush=True)
+            print(f"[E.D.I.T.H.] Could not save voice profile: {exc}", flush=True)
 
     def _schedule_save(self) -> None:
         """Coalesces many small updates into one disk write."""
@@ -220,23 +351,20 @@ class VoiceProfile:
         return max(0.008, min(0.020, self.typical_rms * 0.42))
 
     def build_whisper_prompt(self) -> str:
-        """Compact static vocabulary bias for Whisper (plus optional local-only custom_vocab.txt,
-        never past commands which caused Whisper to echo old commands on quiet audio)."""
+        """Short, clean vocabulary bias for Whisper (core wake word & app names only).
+        Never stuff dozens of Spotify/YouTube artist names here — Whisper hallucinates
+        them on background noise and trailing silence; artist names are instead repaired
+        post-transcription via correct_known_names()."""
         words = [
             "Hey Edith", "Edith", "Spotify", "YouTube", "Instagram", "Google",
             "Chrome", "Brave", "VS Code", "Discord", "WhatsApp", "Notepad", "Settings",
-            "kholo", "band karo", "chalao", "roko", "kam karo", "badhao", "gaana", "kya haal hai",
         ]
-        if CUSTOM_VOCAB_PATH.exists():
-            try:
-                for line in CUSTOM_VOCAB_PATH.read_text(encoding="utf-8").splitlines():
-                    w = line.strip()
-                    if w and not w.startswith("#") and w not in words:
-                        words.append(w)
-            except Exception:
-                pass
-        vocab = ", ".join(words)
-        return f"Hey Edith. {vocab}."[:600]
+        return "Hey Edith. " + ", ".join(words) + "."
+
+    def build_whisper_hotwords(self) -> Optional[str]:
+        """Disabled by default: passing dozens of artist names as hotwords causes Whisper
+        to hallucinate them during ambient noise / trailing silence."""
+        return None
 
     def acoustic_similarity(self, audio_f32: np.ndarray) -> float:
         with self._lock:
@@ -256,7 +384,7 @@ class VoiceProfile:
         """
         Returns (matched, remainder_command, match_reason).
         Checks:
-        1. Exact or alias match in transcript (e.g. 'hey jarvis', 'hey javis', etc.)
+        1. Exact or alias match in transcript (e.g. 'hey edith', 'hey edit', etc.)
         2. Fuzzy phonetic match on the first 1-3 words (catches casual/fast pronunciation)
         3. Personal acoustic voiceprint match (if trained with >= 2 samples)
         """
@@ -313,7 +441,7 @@ class VoiceProfile:
         from_explicit_training: bool = False,
     ) -> bool:
         """
-        Learns from a confirmed 'Hey Jarvis' utterance:
+        Learns from a confirmed 'Hey Edith' utterance:
         - Adds its acoustic embedding to the personal template bank
         - Updates speaking RMS level
         - If from explicit training, learns how Whisper transcribed the user's pronunciation

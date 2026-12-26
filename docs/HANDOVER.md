@@ -10,7 +10,7 @@ This document summarizes the architecture, configuration, key design decisions, 
 Microphone ──► AudioEngine (faster-whisper `small` on CUDA / CPU fallback)
                     │
                     ▼ transcript
-              JarvisServer (WebSocket ws://127.0.0.1:8765) ◄──► PySide6 HUD (`hud/jarvis_hud.py`)
+              EdithServer (WebSocket ws://127.0.0.1:8765) ◄──► PySide6 HUD (`hud/edith_hud.py`)
                     │
                     ├──► LocalLLMRouter (`qwen2.5:3b` via Ollama + <1ms deterministic fast-path)
                     │        ├──► CommandExecutor (`executor.py`)
@@ -30,11 +30,11 @@ Microphone ──► AudioEngine (faster-whisper `small` on CUDA / CPU fallback)
 
 | File | Purpose |
 |---|---|
-| `setup-jarvis.ps1` | One-time setup: validates Python 3.10+ (with `py -3` fallback), creates `backend/.venv`, installs requirements, caches Whisper `small` + Piper voice + Ollama `qwen2.5:3b`, checks mic. |
+| `setup-edith.ps1` | One-time setup: validates Python 3.10+ (with `py -3` fallback), creates `backend/.venv`, installs requirements, caches Whisper `small` + Piper voice + Ollama `qwen2.5:3b`, checks mic. |
 | `setup-spotify.ps1` | One-time interactive OAuth setup for Spotify Premium Web API (writes `backend/.env` and `backend/models/.spotify_cache`). |
-| `start-jarvis.ps1` | Kills duplicate instances, loads `OLLAMA_MODELS`, starts `ollama serve` hidden if needed, launches `backend/server.py` (logging to `logs/`), and runs `hud/jarvis_hud.py`. |
-| `launch-edith-silent.vbs` | Double-click launcher for `start-jarvis.ps1` without a console window. |
-| `backend/config.py` | Central configuration & env-var overrides (`JARVIS_WHISPER_MODEL`, `JARVIS_LLM_MODEL`, `JARVIS_VISION_MODEL`, `EDITH_TTS_VOICE`, `ACTIVE_SESSION_TIMEOUT_SEC`, `SAFE_COMMANDS`). |
+| `start-edith.ps1` | Kills duplicate instances, loads `OLLAMA_MODELS`, starts `ollama serve` hidden if needed, launches `backend/server.py` (logging to `logs/`), and runs `hud/edith_hud.py`. |
+| `launch-edith-silent.vbs` | Double-click launcher for `start-edith.ps1` without a console window. |
+| `backend/config.py` | Central configuration & env-var overrides (`EDITH_WHISPER_MODEL`, `EDITH_LLM_MODEL`, `EDITH_VISION_MODEL`, `EDITH_TTS_VOICE`, `ACTIVE_SESSION_TIMEOUT_SEC`, `SAFE_COMMANDS`). |
 | `backend/server.py` | Async WebSocket server (`origins=[None]` blocks browser CSRF), startup ready-greeting orchestration, and 2-minute sliding **Active ↔ Standby** session manager. |
 | `backend/audio_engine.py` | Mic capture (`sounddevice`), adaptive RMS endpointing, CUDA DLL registration (`nvidia-cublas-cu12` / `nvidia-cudnn-cu12`), multilingual Whisper STT (`small`), wake-word detection, and continuous active-session listening. |
 | `backend/voice_profile.py` | Local acoustic wake-word voiceprint (`templates`), phonetic wake aliases, adaptive RMS threshold, and clean static Whisper `initial_prompt` (+ optional local `custom_vocab.txt`). |
@@ -46,7 +46,7 @@ Microphone ──► AudioEngine (faster-whisper `small` on CUDA / CPU fallback)
 | `backend/tts_engine.py` | Offline Piper TTS (`en_US-lessac-high`) for English and free Edge Neural TTS (`hi-IN-SwaraNeural`) automatically for Devanagari Hindi, decoded in-memory via PyAV. |
 | `backend/user_profile.py` | Loads gitignored `backend/models/user_profile.json` for `open_my_profile`, friend contact lookup, and personalized LLM context. |
 | `backend/app_index.py` | Indexes Start Menu shortcuts, Desktop shortcuts, Registry App Paths, and Microsoft Store / UWP apps via `Get-StartApps`. |
-| `hud/jarvis_hud.py` | 60 FPS frameless transparent PySide6 Arc-Reactor HUD with smooth color morphing, audio-reactive sonar ripples, radar sweep, fade-in panel, live Active Chat log + `2:00` countdown, `SLEEP`, `CMD`, and `MIC ON/OFF`. |
+| `hud/edith_hud.py` | 60 FPS frameless transparent PySide6 Arc-Reactor HUD with smooth color morphing, audio-reactive sonar ripples, radar sweep, fade-in panel, live Active Chat log + `2:00` countdown, `SLEEP`, `CMD`, and `MIC ON/OFF`. |
 
 ---
 
@@ -71,7 +71,7 @@ Microphone ──► AudioEngine (faster-whisper `small` on CUDA / CPU fallback)
 4. **GPU Acceleration & Disk Placement**
    - `faster-whisper` uses `nvidia-cublas-cu12` and `nvidia-cudnn-cu12` registered via `os.add_dll_directory()` — no full CUDA Toolkit install needed (~200ms inference on RTX 3050).
    - Whisper models cache to `backend/models/whisper/` (inside the repo folder, gitignored).
-   - Ollama models can be placed on any drive via the `OLLAMA_MODELS` User environment variable (loaded automatically by `start-jarvis.ps1`).
+   - Ollama models can be placed on any drive via the `OLLAMA_MODELS` User environment variable (loaded automatically by `start-edith.ps1`).
 
 ---
 
@@ -94,8 +94,8 @@ None of these are tracked in git (excluded by `.gitignore`):
 
 ## 5. Quick Operations & Troubleshooting
 
-- **Start E.D.I.T.H.:** `powershell -ExecutionPolicy Bypass -File .\start-jarvis.ps1` (or double-click `launch-edith-silent.vbs`).
+- **Start E.D.I.T.H.:** `powershell -ExecutionPolicy Bypass -File .\start-edith.ps1` (or double-click `launch-edith-silent.vbs`).
 - **Check logs:** Inspect `logs/backend.log` and `logs/backend.err.log`.
-- **Whisper falling back to CPU?** Confirm `nvidia-cublas-cu12` and `nvidia-cudnn-cu12` are installed in `backend/.venv` and check `backend.log` for `[JARVIS] Whisper STT ready: small on CUDA (int8_float16).`
+- **Whisper falling back to CPU?** Confirm `nvidia-cublas-cu12` and `nvidia-cudnn-cu12` are installed in `backend/.venv` and check `backend.log` for `[E.D.I.T.H.] Whisper STT ready: large-v3-turbo on CUDA (int8_float16).`
 - **Screen vision not responding?** Ensure `ollama pull qwen2.5vl:3b` has been run and `ollama list` shows both `qwen2.5:3b` and `qwen2.5vl:3b`.
 - **Spotify Blend playlist not found?** Copy its share link from Spotify and add it to `backend/models/spotify_playlists.json`.

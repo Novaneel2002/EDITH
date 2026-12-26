@@ -18,14 +18,14 @@ from tts_engine import TTSEngine
 
 READY_GREETINGS = [
     "Heyy! I'm awake and ready to vibe, what's the plan?",
-    "Hiii! All warmed up and ready to hang out!",
+    "Hi! All warmed up and ready to hang out!",
     "Yo, Edith is online! What are we doing today?",
     "Hey there! Coffee's imaginary, but I'm wide awake and ready!",
-    "I'm up nd I'm ready — hit me with it!",
+    "I'm up and I'm ready — hit me with it!",
 ]
 
 
-class JarvisServer:
+class EdithServer:
     def __init__(self) -> None:
         self.clients: Set[ServerConnection] = set()
         self.executor = CommandExecutor()
@@ -47,8 +47,6 @@ class JarvisServer:
         self.active_session = False
         self.standby_at: float = 0.0  # epoch timestamp when current 2-min sliding window expires
         self.chat_messages: list[Dict[str, str]] = []
-        self.active_session = False
-        self.chat_messages: list[Dict[str, str]] = []
 
     def _state_payload(self) -> Dict[str, Any]:
         return {
@@ -62,8 +60,6 @@ class JarvisServer:
             "model": OLLAMA_MODEL,
             "active_session": self.active_session,
             "standby_at": self.standby_at,
-            "chat": list(self.chat_messages),
-            "active_session": self.active_session,
             "chat": list(self.chat_messages),
         }
 
@@ -364,6 +360,7 @@ class JarvisServer:
                 spoken = detail if (tool_name in ("system_control", "spotify_control", "read_screen", "answer_from_web") and detail) else label
                 self._append_chat("assistant", spoken)
                 self.llm.record_turn(cleaned, spoken)
+                self.llm.record_tool_outcome(cleaned, tool_name, tool_args, ok=bool(result.get("ok")))
                 await self.set_state(final_state, detail or label, transcript=cleaned, extra={"action_label": label})
                 if self.tts:
                     self.tts.speak(spoken)
@@ -488,7 +485,7 @@ class JarvisServer:
             on_speaking=lambda speaking: self.audio.set_busy(speaking, "tts") if self.audio else None
         )
 
-        print(f"[JARVIS] WebSocket server listening on ws://{WS_HOST}:{WS_PORT}", flush=True)
+        print(f"[E.D.I.T.H.] WebSocket server listening on ws://{WS_HOST}:{WS_PORT}", flush=True)
         # SECURITY: origins=[None] rejects any connection that carries a browser Origin header.
         # Without this, any website you visit could open ws://127.0.0.1:8765 and send
         # text_command / confirm_action messages -> arbitrary PowerShell execution.
@@ -497,23 +494,35 @@ class JarvisServer:
             self.audio.start()
             self.tts.start()
 
+            # One-shot background sync of Spotify artists & local YouTube channels into auto_vocab.json (~0% ongoing CPU)
+            async def _sync_media_vocab():
+                try:
+                    sp_n = await asyncio.to_thread(self.executor.spotify.sync_favorite_artists)
+                    yt_n = await asyncio.to_thread(self.executor.youtube.sync_browser_channels)
+                    if sp_n or yt_n:
+                        print(f"[E.D.I.T.H.] Auto-learned vocab: +{sp_n} Spotify artists, +{yt_n} YouTube creators.", flush=True)
+                except Exception:
+                    pass
+
+            asyncio.create_task(_sync_media_vocab())
+
             # Check Ollama & warm up model in background
             async def _init_llm():
                 health = {}
-                # Ollama may still be starting (start-jarvis launches it just before us)
+                # Ollama may still be starting (start-edith launches it just before us)
                 for _ in range(10):
                     health = await self.llm.check_health()
                     if health.get("reachable"):
                         break
                     await asyncio.sleep(1.5)
                 if not health.get("reachable"):
-                    print("[JARVIS] WARNING: Ollama is not reachable on 127.0.0.1:11434", flush=True)
+                    print("[E.D.I.T.H.] WARNING: Ollama is not reachable on 127.0.0.1:11434", flush=True)
                 elif not health.get("has_model"):
-                    print(f"[JARVIS] WARNING: Model '{OLLAMA_MODEL}' not found in Ollama.", flush=True)
+                    print(f"[E.D.I.T.H.] WARNING: Model '{OLLAMA_MODEL}' not found in Ollama.", flush=True)
                 else:
-                    print(f"[JARVIS] Warming up {OLLAMA_MODEL} on GPU...", flush=True)
+                    print(f"[E.D.I.T.H.] Warming up {OLLAMA_MODEL} on GPU...", flush=True)
                     await self.llm.warm_up()
-                    print(f"[JARVIS] {OLLAMA_MODEL} ready.", flush=True)
+                    print(f"[E.D.I.T.H.] {OLLAMA_MODEL} ready.", flush=True)
                 self._llm_ready = True
                 await self._maybe_announce_ready()
 
@@ -544,6 +553,6 @@ class JarvisServer:
 
 if __name__ == "__main__":
     try:
-        asyncio.run(JarvisServer().run())
+        asyncio.run(EdithServer().run())
     except KeyboardInterrupt:
         pass

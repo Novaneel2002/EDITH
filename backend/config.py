@@ -6,35 +6,34 @@ WS_HOST = "127.0.0.1"
 WS_PORT = 8765
 
 # Local Ollama LLM settings (runs on RTX 3050 6GB, ~2GB VRAM)
-OLLAMA_URL = os.environ.get("JARVIS_OLLAMA_URL", "http://127.0.0.1:11434")
-OLLAMA_MODEL = os.environ.get("JARVIS_LLM_MODEL", "qwen2.5:3b")
-OLLAMA_KEEP_ALIVE = "30m"
+OLLAMA_URL = os.environ.get("EDITH_OLLAMA_URL", "http://127.0.0.1:11434")
+OLLAMA_MODEL = os.environ.get("EDITH_LLM_MODEL", "qwen2.5:3b")
+OLLAMA_KEEP_ALIVE = os.environ.get("EDITH_OLLAMA_KEEP_ALIVE", "5m")
 
 # Local Vision LLM (on-demand screen reading, short keep_alive so it frees VRAM)
-VISION_MODEL = os.environ.get("JARVIS_VISION_MODEL", "qwen2.5vl:3b")
+VISION_MODEL = os.environ.get("EDITH_VISION_MODEL", "qwen2.5vl:3b")
 VISION_KEEP_ALIVE = "2m"
 
-# Local Speech-to-Text (faster-whisper) — multilingual 'small' supports English, Hindi & Hinglish
-WHISPER_MODEL = os.environ.get("JARVIS_WHISPER_MODEL", "small")
-WHISPER_DEVICE = os.environ.get("JARVIS_WHISPER_DEVICE", "auto")        # Uses CUDA GPU if available, else CPU
-WHISPER_COMPUTE_TYPE = os.environ.get("JARVIS_WHISPER_COMPUTE", "int8_float16")
+# Local Speech-to-Text (faster-whisper) — 'medium.en' balances high English accuracy with fast CUDA speed
+WHISPER_MODEL = os.environ.get("EDITH_WHISPER_MODEL", "medium.en")
+WHISPER_DEVICE = os.environ.get("EDITH_WHISPER_DEVICE", "auto")        # Uses CUDA GPU if available, else CPU
+WHISPER_COMPUTE_TYPE = os.environ.get("EDITH_WHISPER_COMPUTE", "int8_float16")
 WHISPER_CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "whisper")
 
-# Voice Output: Edge Neural TTS (bubbly Indian English + Hindi) with 100% offline Piper fallback
-TTS_EDGE_ENABLED = os.environ.get("EDITH_EDGE_TTS", "1").strip().lower() not in ("0", "false", "no")
+# Voice Output: 100% offline Piper TTS (English) with optional Edge Neural EN fallback
+TTS_EDGE_ENABLED = os.environ.get("EDITH_EDGE_TTS", "0").strip().lower() not in ("0", "false", "no")
 TTS_EDGE_VOICE_EN = os.environ.get("EDITH_EDGE_VOICE_EN", "en-IN-NeerjaExpressiveNeural")
-TTS_EDGE_VOICE_HI = os.environ.get("EDITH_EDGE_VOICE_HI", "hi-IN-SwaraNeural")
 TTS_VOICE_NAME = os.environ.get("EDITH_TTS_VOICE", "en_US-lessac-medium")
 TTS_VOICE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "voices")
 
 # Wake word: detected via Whisper transcript + learned aliases/voiceprint (see voice_profile.py)
 
-# Audio capture settings
+# Audio capture settings (matches last working commit a8fe9cb)
 SAMPLE_RATE = 16000
 CHANNELS = 1
 CHUNK_SAMPLES = 1280          # 80ms frames
 SILENCE_RMS_THRESHOLD = 0.012 # Adaptive fallback if ambient noise is low
-SILENCE_DURATION_SEC = 1.05   # Wait ~1.0s of silence after speech ends before transcribing
+SILENCE_DURATION_SEC = 0.72   # Snappy ~0.7s pause after speech ends before transcribing
 MIN_SPEECH_SEC = 0.30
 MAX_RECORD_SEC = 15.0
 

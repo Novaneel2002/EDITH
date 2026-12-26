@@ -5,7 +5,7 @@ $EnvFile = Join-Path $Root "backend\.env"
 $RedirectUri = "http://127.0.0.1:8888/callback"
 
 if (-not (Test-Path $Python)) {
-    Write-Host "[ERROR] Virtual environment not found. Run setup-jarvis.ps1 first." -ForegroundColor Red
+    Write-Host "[ERROR] Virtual environment not found. Run setup-edith.ps1 first." -ForegroundColor Red
     exit 1
 }
 

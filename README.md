@@ -4,10 +4,10 @@ A fast, free, offline-first voice assistant for Windows with a 60 FPS futuristic
 
 ## Stack (100% Free & Local)
 - **Wake Word:** `"Hey Edith"` — detected from a local Whisper transcript plus learned phonetic aliases and a personal voiceprint (`backend/voice_profile.py`). Train it via right-click → *Train My Voice*.
-- **Speech-to-Text:** `faster-whisper` (`small.en`, CUDA GPU `int8_float16` via `nvidia-cublas-cu12` / `nvidia-cudnn-cu12` with automatic CPU `int8` fallback; override with `JARVIS_WHISPER_MODEL`).
+- **Speech-to-Text:** `faster-whisper` (`large-v3-turbo`, CUDA GPU `int8_float16` via `nvidia-cublas-cu12` / `nvidia-cudnn-cu12` with automatic CPU `int8` fallback; override with `EDITH_WHISPER_MODEL`).
 - **Voice Output:** `Piper TTS` (`en_US-lessac-high`; override with `EDITH_TTS_VOICE`, e.g. `en_GB-cori-high`, `en_US-amy-medium`).
-- **Local LLM:** `Ollama` running `qwen2.5:3b` for tool-calling and casual conversation (override with `JARVIS_LLM_MODEL`), plus a sub-millisecond fast-path for common commands.
-- **On-Demand Screen Vision:** `Ollama` running `qwen2.5vl:3b` (override with `JARVIS_VISION_MODEL`) for reading your screen or opening links visible in chat apps.
+- **Local LLM:** `Ollama` running `qwen2.5:3b` for tool-calling and casual conversation (override with `EDITH_LLM_MODEL`), plus a sub-millisecond fast-path for common commands.
+- **On-Demand Screen Vision:** `Ollama` running `qwen2.5vl:3b` (override with `EDITH_VISION_MODEL`) for reading your screen or opening links visible in chat apps.
 - **Windows Executor:** Auto-indexed Start Menu / Store app launcher + system controls + PowerShell runner (with UI confirmation for risky commands).
 - **HUD:** `PySide6` 60 FPS frameless transparent overlay with an animated audio-reactive Arc-Reactor orb, smooth panel transitions, **MIC ON / MIC OFF** toggle, quick text command input, and system tray menu.
 
@@ -27,10 +27,10 @@ A fast, free, offline-first voice assistant for Windows with a 60 FPS futuristic
 
 ## Setup & Running
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\setup-jarvis.ps1    # one-time base setup
+powershell -ExecutionPolicy Bypass -File .\setup-edith.ps1    # one-time base setup
 ollama pull qwen2.5vl:3b                                       # optional: screen vision
 powershell -ExecutionPolicy Bypass -File .\setup-spotify.ps1   # optional: Spotify Premium voice control
-powershell -ExecutionPolicy Bypass -File .\start-jarvis.ps1    # launch E.D.I.T.H.
+powershell -ExecutionPolicy Bypass -File .\start-edith.ps1    # launch E.D.I.T.H.
 ```
 Or double-click `launch-edith-silent.vbs` to start without a console window. Backend logs go to `logs\backend.log` / `logs\backend.err.log`.
 

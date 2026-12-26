@@ -13,12 +13,9 @@ import sounddevice as sd
 from config import (
     TTS_EDGE_ENABLED,
     TTS_EDGE_VOICE_EN,
-    TTS_EDGE_VOICE_HI,
     TTS_VOICE_DIR,
     TTS_VOICE_NAME,
 )
-
-_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 
 
 def _voice_url_base(voice_name: str) -> str:
@@ -54,10 +51,9 @@ def _decode_mp3_bytes(mp3_bytes: bytes) -> Tuple[np.ndarray, int]:
 
 class TTSEngine:
     """
-    Bilingual Indian English + Hindi Neural TTS:
-    - Primary (when online): Edge Neural TTS (`en-IN-NeerjaExpressiveNeural` for Indian English,
-      `hi-IN-SwaraNeural` automatically when Hindi Devanagari is detected).
-    - Fallback (100% offline): Local Piper TTS (`en_US-lessac-high`), cached in `backend/models/voices`.
+    English-only TTS:
+    - Primary (100% offline): Local Piper TTS (`en_US-lessac-medium`), cached in `backend/models/voices`.
+    - Optional fallback (when enabled & online): Edge Neural TTS (`en-IN-NeerjaExpressiveNeural`).
     """
 
     def __init__(
@@ -82,7 +78,7 @@ class TTSEngine:
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
-        self._thread = threading.Thread(target=self._worker, name="jarvis-tts", daemon=True)
+        self._thread = threading.Thread(target=self._worker, name="edith-tts", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
@@ -146,12 +142,12 @@ class TTSEngine:
                 import av  # noqa: F401
                 self._edge_ok = True
                 print(
-                    f"[JARVIS] Neural TTS ready: {TTS_EDGE_VOICE_EN} (EN-IN) + {TTS_EDGE_VOICE_HI} (HI-IN).",
+                    f"[E.D.I.T.H.] Neural TTS ready: {TTS_EDGE_VOICE_EN} (EN-IN).",
                     flush=True,
                 )
             except Exception as exc:
                 self._edge_ok = False
-                print(f"[JARVIS] Edge TTS unavailable ({exc}), using offline Piper only.", flush=True)
+                print(f"[E.D.I.T.H.] Edge TTS unavailable ({exc}), using offline Piper only.", flush=True)
 
         # Always load local Piper voice as 100% offline fallback
         try:
@@ -162,9 +158,9 @@ class TTSEngine:
 
             onnx_path, json_path = self._ensure_voice_files()
             self._voice = PiperVoice.load(str(onnx_path), config_path=str(json_path))
-            print(f"[JARVIS] Offline Piper TTS fallback ready ({TTS_VOICE_NAME}).", flush=True)
+            print(f"[E.D.I.T.H.] Offline Piper TTS fallback ready ({TTS_VOICE_NAME}).", flush=True)
         except Exception as exc:
-            print(f"[JARVIS] Piper TTS fallback unavailable: {exc}", flush=True)
+            print(f"[E.D.I.T.H.] Piper TTS fallback unavailable: {exc}", flush=True)
             self._voice = None
 
         self._ready = bool(self._edge_ok or self._voice is not None)
@@ -173,7 +169,7 @@ class TTSEngine:
     def _synthesize_edge_pcm(self, text: str) -> Optional[Tuple[np.ndarray, int]]:
         if not self._edge_ok:
             return None
-        voice = TTS_EDGE_VOICE_HI if _DEVANAGARI_RE.search(text) else TTS_EDGE_VOICE_EN
+        voice = TTS_EDGE_VOICE_EN
 
         async def _fetch() -> bytes:
             import edge_tts
@@ -191,7 +187,7 @@ class TTSEngine:
                 return None
             return _decode_mp3_bytes(mp3_bytes)
         except Exception as exc:
-            print(f"[JARVIS] Edge TTS fallback to Piper ({exc})", flush=True)
+            print(f"[E.D.I.T.H.] Edge TTS fallback to Piper ({exc})", flush=True)
             return None
 
     def _synthesize_piper_pcm(self, text: str) -> Tuple[np.ndarray, int]:
@@ -218,11 +214,6 @@ class TTSEngine:
         return pcm, int(sample_rate)
 
     def _synthesize_to_pcm(self, text: str) -> Tuple[np.ndarray, int]:
-        # Keep local Piper (en_US-lessac-high) for English; use hi-IN-SwaraNeural for Hindi Devanagari
-        if _DEVANAGARI_RE.search(text):
-            edge_res = self._synthesize_edge_pcm(text)
-            if edge_res is not None and edge_res[0].size > 0:
-                return edge_res
         if self._voice is not None:
             return self._synthesize_piper_pcm(text)
         edge_res = self._synthesize_edge_pcm(text)
@@ -233,7 +224,7 @@ class TTSEngine:
     @staticmethod
     def _split_sentences(text: str) -> list[str]:
         """Splits multi-sentence replies so the first sentence starts speaking immediately."""
-        parts = [p.strip() for p in re.split(r"(?<=[.!?।])\s+", text) if p.strip()]
+        parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", text) if p.strip()]
         return parts or [text]
 
     def _worker(self) -> None:
@@ -269,7 +260,7 @@ class TTSEngine:
                             speaking_started = True
                         sd.play(pcm, samplerate=sr, blocking=True)
             except Exception as exc:
-                print(f"[JARVIS] TTS playback error: {exc}", flush=True)
+                print(f"[E.D.I.T.H.] TTS playback error: {exc}", flush=True)
             finally:
                 if speaking_started and self.on_speaking:
                     self.on_speaking(False)

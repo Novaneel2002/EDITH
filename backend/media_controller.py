@@ -2,6 +2,9 @@ import difflib
 import json
 import os
 import re
+import shutil
+import sqlite3
+import tempfile
 import time
 import urllib.parse
 import webbrowser
@@ -9,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from screen_context import navigate_in_tab, search_in_youtube_pwa
+from voice_profile import add_auto_vocab, correct_known_names
 
 BACKEND_DIR = Path(__file__).resolve().parent
 ENV_PATH = BACKEND_DIR / ".env"
@@ -119,8 +123,51 @@ def _get_env(key: str, default: str = "") -> str:
 class YouTubeController:
     """Handles YouTube search and direct instant-play via yt-dlp (opens a new tab by default)."""
 
+    def sync_browser_channels(self) -> int:
+        """Passively learns YouTube channel/creator names from local Chrome/Brave/Edge History (read-only copy)."""
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if not local_app:
+            return 0
+        history_paths = [
+            Path(local_app) / "Google" / "Chrome" / "User Data" / "Default" / "History",
+            Path(local_app) / "BraveSoftware" / "Brave-Browser" / "User Data" / "Default" / "History",
+            Path(local_app) / "Microsoft" / "Edge" / "User Data" / "Default" / "History",
+        ]
+        channels: list[str] = []
+        for hp in history_paths:
+            if not hp.is_file():
+                continue
+            tmp_path = None
+            try:
+                fd, tmp_path = tempfile.mkstemp(suffix=".sqlite")
+                os.close(fd)
+                shutil.copy2(hp, tmp_path)
+                conn = sqlite3.connect(tmp_path)
+                try:
+                    cur = conn.execute(
+                        "SELECT title FROM urls "
+                        "WHERE (url LIKE '%youtube.com/@%' OR url LIKE '%youtube.com/c/%' OR url LIKE '%youtube.com/channel/%') "
+                        "AND title LIKE '% - YouTube' "
+                        "ORDER BY last_visit_time DESC LIMIT 40"
+                    )
+                    for (title,) in cur.fetchall():
+                        name = re.sub(r"\s*-\s*YouTube\s*$", "", str(title or "")).strip()
+                        if name:
+                            channels.append(name)
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+            finally:
+                if tmp_path:
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+        return add_auto_vocab("youtube_channels", channels) if channels else 0
+
     def search(self, query: str, new_tab: bool = True) -> Dict[str, Any]:
-        q = query.strip()
+        q = correct_known_names(query.strip())
         if not q:
             if new_tab or not navigate_in_tab("https://www.youtube.com", target_site="youtube", new_tab=False):
                 webbrowser.open_new_tab("https://www.youtube.com")
@@ -140,7 +187,7 @@ class YouTubeController:
         }
 
     def play(self, query: str, new_tab: bool = True) -> Dict[str, Any]:
-        q = query.strip()
+        q = correct_known_names(query.strip())
         if not q:
             return self.search("", new_tab=new_tab)
 
@@ -163,6 +210,9 @@ class YouTubeController:
                     entry = entries[0]
                     video_id = entry.get("id")
                     title = entry.get("title") or q
+                    channel = entry.get("channel") or entry.get("uploader") or ""
+                    if channel:
+                        add_auto_vocab("youtube_channels", [channel])
                     if video_id:
                         url = f"https://www.youtube.com/watch?v={video_id}"
                         if new_tab or not navigate_in_tab(url, target_site="youtube", new_tab=False):
@@ -173,7 +223,7 @@ class YouTubeController:
                             "detail": title,
                         }
         except Exception as exc:
-            print(f"[JARVIS] yt-dlp lookup failed, falling back to search page: {exc}", flush=True)
+            print(f"[E.D.I.T.H.] yt-dlp lookup failed, falling back to search page: {exc}", flush=True)
 
         return self.search(q, new_tab=new_tab)
 
@@ -263,6 +313,23 @@ class SpotifyController:
             "detail": "Run setup-spotify.ps1 once for instant Spotify voice playback.",
         }
 
+    def sync_favorite_artists(self) -> int:
+        """Pulls artist names from the user's Spotify Liked Songs into auto_vocab.json (one-shot, lightweight)."""
+        try:
+            sp = self._get_client()
+            if sp is None:
+                return 0
+            artists: list[str] = []
+            saved = sp.current_user_saved_tracks(limit=50)
+            for item in (saved or {}).get("items") or []:
+                track = (item or {}).get("track") or {}
+                for a in track.get("artists") or []:
+                    if isinstance(a, dict) and a.get("name"):
+                        artists.append(a["name"])
+            return add_auto_vocab("spotify_artists", artists) if artists else 0
+        except Exception:
+            return 0
+
     def control(
         self,
         action: str,
@@ -271,7 +338,7 @@ class SpotifyController:
         value: Optional[Any] = None,
     ) -> Dict[str, Any]:
         act = (action or "").strip().lower()
-        q = (query or "").strip()
+        q = correct_known_names((query or "").strip())
 
         if act == "search":
             if not q:
@@ -288,7 +355,7 @@ class SpotifyController:
         try:
             sp = self._get_client()
         except Exception as exc:
-            print(f"[JARVIS] Spotify client init error: {exc}", flush=True)
+            print(f"[E.D.I.T.H.] Spotify client init error: {exc}", flush=True)
 
         # Fallback when Spotify Web API hasn't been authenticated yet
         if sp is None:
@@ -316,7 +383,10 @@ class SpotifyController:
                 if not item:
                     return {"ok": True, "action_label": "Nothing playing", "detail": "Spotify is not playing anything right now."}
                 name = item.get("name", "Unknown")
-                artists = ", ".join(a.get("name", "") for a in item.get("artists", []) if a.get("name"))
+                artist_list = [a.get("name", "") for a in item.get("artists", []) if a.get("name")]
+                if artist_list:
+                    add_auto_vocab("spotify_artists", artist_list)
+                artists = ", ".join(artist_list)
                 summary = f"{name} by {artists}" if artists else name
                 return {"ok": True, "action_label": "Now Playing", "detail": summary}
 
@@ -402,11 +472,16 @@ class SpotifyController:
                 uri = top["uri"]
                 title = top.get("name", q)
                 if search_type == "track":
-                    artists = ", ".join(a.get("name", "") for a in top.get("artists", []) if a.get("name"))
+                    artist_list = [a.get("name", "") for a in top.get("artists", []) if a.get("name")]
+                    if artist_list:
+                        add_auto_vocab("spotify_artists", artist_list)
+                    artists = ", ".join(artist_list)
                     sp.start_playback(device_id=dev_id, uris=[uri])
                     label = f"Playing {title} by {artists}" if artists else f"Playing {title}"
                     return {"ok": True, "action_label": label, "detail": label}
                 else:
+                    if search_type == "artist" and title:
+                        add_auto_vocab("spotify_artists", [title])
                     sp.start_playback(device_id=dev_id, context_uri=uri)
                     return {"ok": True, "action_label": f"Playing {title} on Spotify", "detail": title}
 

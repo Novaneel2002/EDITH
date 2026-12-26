@@ -28,6 +28,14 @@ from config import (
 )
 from voice_profile import VoiceProfile
 
+# Common Whisper hallucinations emitted on fan hum, clicks, or faint background noise
+_NOISE_HALLUCINATIONS = {
+    "thank you", "thank you.", "thanks", "thanks.", "thanks for watching",
+    "thanks for watching.", "thank you for watching", "thank you for watching.",
+    "you", "you.", "bye", "bye.", "bye-bye", "bye-bye.", "okay", "ok",
+    "hmm", "uh", "um", "ah", "oh", "subtitles by", "amara.org",
+}
+
 
 _CUDA_DLL_HANDLES: list = []
 
@@ -95,6 +103,7 @@ class AudioEngine:
         self._on_cuda = False
         self._models_ready = False
         self._worker_thread: Optional[threading.Thread] = None
+        self._wake_cooldown_until: float = 0.0
 
     @property
     def mic_enabled(self) -> bool:
@@ -117,15 +126,14 @@ class AudioEngine:
             try:
                 model = WhisperModel(WHISPER_MODEL, device="cuda", compute_type=compute_type, download_root=WHISPER_CACHE_DIR)
                 # Verify CUDA runtime DLLs (cuBLAS/cuDNN) work with a tiny dummy pass
-                dummy_lang = "en" if WHISPER_MODEL.endswith(".en") else None
-                list(model.transcribe(np.zeros(SAMPLE_RATE // 4, dtype=np.float32), language=dummy_lang, beam_size=1)[0])
+                list(model.transcribe(np.zeros(SAMPLE_RATE // 4, dtype=np.float32), language="en", beam_size=1)[0])
                 self._whisper_model = model
                 self._on_cuda = True
                 self._models_ready = True
-                print(f"[JARVIS] Whisper STT ready: {WHISPER_MODEL} on CUDA ({compute_type}).", flush=True)
+                print(f"[E.D.I.T.H.] Whisper STT ready: {WHISPER_MODEL} on CUDA ({compute_type}).", flush=True)
                 return
             except Exception as exc:
-                print(f"[JARVIS] Whisper CUDA unavailable ({exc}), falling back to CPU int8.", flush=True)
+                print(f"[E.D.I.T.H.] Whisper CUDA unavailable ({exc}), falling back to CPU int8.", flush=True)
 
         self._whisper_model = WhisperModel(
             WHISPER_MODEL,
@@ -134,13 +142,13 @@ class AudioEngine:
             download_root=WHISPER_CACHE_DIR,
         )
         self._models_ready = True
-        print(f"[JARVIS] Whisper STT ready: {WHISPER_MODEL} on CPU (int8).", flush=True)
+        print(f"[E.D.I.T.H.] Whisper STT ready: {WHISPER_MODEL} on CPU (int8).", flush=True)
 
     def start(self) -> None:
         if self._worker_thread and self._worker_thread.is_alive():
             return
         self._stop_event.clear()
-        self._worker_thread = threading.Thread(target=self._run_loop, name="jarvis-audio", daemon=True)
+        self._worker_thread = threading.Thread(target=self._run_loop, name="edith-audio", daemon=True)
         self._worker_thread.start()
 
     def stop(self) -> None:
@@ -236,44 +244,60 @@ class AudioEngine:
         cleaned = re.sub(r"(\b.{3,40}?)(?:[,.\s]+\1){2,}", r"\1", cleaned, flags=re.IGNORECASE)
         return cleaned.strip(" ,")
 
-    def _transcribe_audio(self, audio_np: np.ndarray, use_prompt: bool = True, beam_size: int = 1) -> str:
+    def _transcribe_audio(
+        self,
+        audio_np: np.ndarray,
+        use_prompt: bool = True,
+        beam_size: int = 1,
+        strict_vad: bool = False,
+        fast_wake: bool = False,
+    ) -> str:
         norm = self._normalize_audio(audio_np)
-        lang = "en" if WHISPER_MODEL.endswith(".en") else None
         segments, _ = self._whisper_model.transcribe(
             norm,
-            language=lang,
-            beam_size=beam_size,
-            best_of=beam_size,
-            # Temperature fallback + compression_ratio_threshold + repetition_penalty prevent
-            # Whisper from getting stuck in repetition loops ("Play Spotify., Play Spotify., ...").
-            temperature=(0.0, 0.2, 0.4),
+            language="en",
+            beam_size=1 if fast_wake else beam_size,
+            best_of=1,
+            # Greedy single-pass decode with without_timestamps=True is ~2-3x faster on GPU/CPU.
+            temperature=0.0,
             compression_ratio_threshold=2.2,
             repetition_penalty=1.15,
             no_repeat_ngram_size=3,
+            without_timestamps=True,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 250},
             condition_on_previous_text=False,
-            initial_prompt=self.profile.build_whisper_prompt() if use_prompt else None,
+            initial_prompt=(
+                "Hey Edith." if fast_wake else (self.profile.build_whisper_prompt() if use_prompt else None)
+            ),
+            hotwords=self.profile.build_whisper_hotwords() if (use_prompt and not fast_wake) else None,
         )
         parts = []
+        max_no_speech = 0.0
         for seg in segments:
-            # Drop segments Whisper itself thinks are silence/noise - these are where it
-            # hallucinates (often echoing the initial_prompt, e.g. "Hey Edith.")
-            if getattr(seg, "no_speech_prob", 0.0) > 0.6 and getattr(seg, "avg_logprob", 0.0) < -0.8:
+            nsp = float(getattr(seg, "no_speech_prob", 0.0))
+            alp = float(getattr(seg, "avg_logprob", 0.0))
+            cr = float(getattr(seg, "compression_ratio", 0.0))
+            # Drop segments Whisper itself thinks are silence/noise
+            if nsp > 0.6 and alp < -0.8:
                 continue
-            if getattr(seg, "compression_ratio", 0.0) > 2.4:
+            if cr > 2.4:
                 continue
+            max_no_speech = max(max_no_speech, nsp)
             parts.append(seg.text.strip())
         text = self._clean_repetition(" ".join(parts).strip())
-        if text.lower().startswith("voice commands for windows"):
+        low = text.lower().strip()
+        if not low or low.startswith("voice commands for windows"):
             return ""  # prompt echo hallucination
+        if low in _NOISE_HALLUCINATIONS and max_no_speech > 0.35:
+            return ""
         return text
 
     # Wake detection buffers: allow up to ~6.8s for long one-breath commands before forcing a check,
     # with a small overlap so a wake phrase spoken mid-stream is never lost.
     _WAKE_MAX_FRAMES = 85        # ~6.8s at 80ms/chunk
     _WAKE_OVERLAP_FRAMES = 8     # ~0.64s overlap across continuous chunks
-    _WAKE_QUICK_CHECK_SEC = 2.4  # long bursts: only transcribe the opening to look for the wake word
+    _WAKE_QUICK_CHECK_SEC = 1.8  # long bursts: only transcribe the opening to look for the wake word
 
     def _process_wake_candidate(self, captured: list, audio_q: "queue.Queue[np.ndarray]") -> None:
         if len(captured) < 4:
@@ -283,7 +307,11 @@ class AudioEngine:
         # Active session mode: user is already in a 2-minute conversation -> no wake word needed!
         if self._active_session:
             try:
-                text = self._transcribe_audio(audio_np, beam_size=2 if self._on_cuda else 1)
+                text = self._transcribe_audio(
+                    audio_np,
+                    beam_size=1,
+                    strict_vad=True,
+                )
             except Exception:
                 return
             if not text or len(text.strip()) < 2:
@@ -299,26 +327,32 @@ class AudioEngine:
                     return
             except Exception:
                 pass
-            print(f"[JARVIS] Active session heard: '{text}'", flush=True)
+            print(f"[E.D.I.T.H.] Active session heard: '{text}'", flush=True)
             self._emit_transcript(text)
+            return
+
+        # Standby throttle: if continuous background video/TV just failed wake check, wait briefly
+        if time.monotonic() < self._wake_cooldown_until:
             return
 
         long_burst = audio_np.size > int(SAMPLE_RATE * (self._WAKE_QUICK_CHECK_SEC + 0.6))
 
-        # CPU saver: for long bursts (normal conversation / TV) only transcribe the opening
+        # GPU/CPU saver: fast greedy 1-beam decode on just the opening 1.8s for wake detection
         probe = audio_np[: int(SAMPLE_RATE * self._WAKE_QUICK_CHECK_SEC)] if long_burst else audio_np
-        wake_beam = 2 if self._on_cuda else 1
         try:
-            text = self._transcribe_audio(probe, beam_size=wake_beam)
+            text = self._transcribe_audio(probe, fast_wake=True)
         except Exception:
             text = ""
 
         try:
             matched, remainder, reason = self.profile.match_wake_word(probe, text)
         except Exception as exc:
-            print(f"[JARVIS] Wake match error: {exc}", flush=True)
+            print(f"[E.D.I.T.H.] Wake match error: {exc}", flush=True)
             return
         if not matched:
+            if long_burst:
+                # Continuous background speech (e.g. YouTube/TV) — brief backoff to save GPU
+                self._wake_cooldown_until = time.monotonic() + 0.8
             return
 
         if long_burst:
@@ -331,7 +365,7 @@ class AudioEngine:
             except Exception:
                 pass
 
-        print(f"[JARVIS] Wake matched ({reason}): '{text}'", flush=True)
+        print(f"[E.D.I.T.H.] Wake matched ({reason}): '{text}'", flush=True)
         # Learn only from transcript-confirmed wakes. Learning from voiceprint-only
         # matches would self-reinforce false positives.
         if not reason.startswith("voiceprint"):
@@ -388,6 +422,7 @@ class AudioEngine:
                     wake_frames: list[np.ndarray] = []
                     pre_roll: deque[np.ndarray] = deque(maxlen=3)  # ~240ms pre-roll so first syllable isn't clipped
                     wake_speaking = False
+                    wake_speech_chunks = 0
                     wake_silence_chunks = 0
                     ambient_rms = self.profile.get_rms_threshold() * 0.6
                     was_busy = False
@@ -398,6 +433,7 @@ class AudioEngine:
                             self._train_trigger.clear()
                             wake_frames.clear()
                             wake_speaking = False
+                            wake_speech_chunks = 0
                             self._run_voice_training(audio_q, total_samples=3)
                             continue
 
@@ -406,6 +442,7 @@ class AudioEngine:
                             self._manual_trigger.clear()
                             wake_frames.clear()
                             wake_speaking = False
+                            wake_speech_chunks = 0
                             self._capture_and_transcribe(audio_q)
                             continue
 
@@ -419,6 +456,7 @@ class AudioEngine:
                             wake_frames.clear()
                             pre_roll.clear()
                             wake_speaking = False
+                            wake_speech_chunks = 0
                             wake_silence_chunks = 0
                             continue
 
@@ -435,8 +473,8 @@ class AudioEngine:
                         f32 = chunk.astype(np.float32) / 32768.0
                         rms = float(np.sqrt(np.mean(f32 * f32)) + 1e-8)
                         base_thresh = self.profile.get_rms_threshold()
-                        # Start threshold vs lower hysteresis "keep speaking" threshold so softer
-                        # syllables mid-sentence NEVER falsely count as silence.
+                        # Exact sensitivity from commit a8fe9cb: start threshold vs lower hysteresis
+                        # "keep speaking" threshold so softer syllables mid-sentence never cut off.
                         start_thresh = max(base_thresh, min(0.05, ambient_rms * 1.75))
                         active_thresh = start_thresh * 0.65 if wake_speaking else start_thresh
 
@@ -445,6 +483,7 @@ class AudioEngine:
                                 wake_frames.extend(pre_roll)
                                 pre_roll.clear()
                             wake_speaking = True
+                            wake_speech_chunks += 1
                             wake_silence_chunks = 0
                             wake_frames.append(chunk)
                             if self._active_session:
@@ -452,10 +491,13 @@ class AudioEngine:
                             max_frames = 160 if self._active_session else self._WAKE_MAX_FRAMES  # ~12.8s in active chat
                             if len(wake_frames) >= max_frames:
                                 captured = list(wake_frames)
+                                speech_cnt = wake_speech_chunks
                                 wake_frames = wake_frames[-self._WAKE_OVERLAP_FRAMES :]
                                 wake_speaking = False
+                                wake_speech_chunks = 0
                                 self._emit_level(0.0)
-                                self._process_wake_candidate(captured, audio_q)
+                                if speech_cnt >= 2:
+                                    self._process_wake_candidate(captured, audio_q)
                         else:
                             if not wake_speaking:
                                 # Only adapt room noise floor while NOT speaking (never climb during user's sentence!)
@@ -464,15 +506,20 @@ class AudioEngine:
                             else:
                                 wake_frames.append(chunk)
                                 wake_silence_chunks += 1
-                                # Wait ~1.6s of real silence in active chat (0.8s in standby) before cutting off
-                                needed_silence = 20 if self._active_session else 10
+                                # Snappy silence cutoff: ~0.88s in active chat (0.56s in standby)
+                                needed_silence = 11 if self._active_session else 7
                                 if wake_silence_chunks >= needed_silence:
                                     captured = list(wake_frames)
+                                    speech_cnt = wake_speech_chunks
                                     wake_frames.clear()
                                     wake_speaking = False
+                                    wake_speech_chunks = 0
                                     wake_silence_chunks = 0
                                     self._emit_level(0.0)
-                                    self._process_wake_candidate(captured, audio_q)
+                                    # Require at least ~160ms (2 chunks) of real above-threshold audio
+                                    # so single clicks/taps never hit Whisper.
+                                    if speech_cnt >= 2:
+                                        self._process_wake_candidate(captured, audio_q)
             except Exception as exc:
                 self._emit_state("error", {"detail": f"Microphone error: {exc}"})
                 time.sleep(2.0)
@@ -611,8 +658,8 @@ class AudioEngine:
 
         self._emit_state("thinking", {"detail": "Transcribing..."})
         try:
-            # beam_size=2 gives near-identical accuracy to beam_size=5 at ~2x the speed
-            text = self._transcribe_audio(audio_np, beam_size=2)
+            # beam_size=1 greedy decode for fastest response latency
+            text = self._transcribe_audio(audio_np, beam_size=1)
         except Exception as exc:
             self._emit_state("error", {"detail": f"Transcription error: {exc}"})
             return

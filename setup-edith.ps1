@@ -4,13 +4,13 @@ $BackendDir = Join-Path $Root "backend"
 $VenvDir = Join-Path $BackendDir ".venv"
 $Python = Join-Path $VenvDir "Scripts\python.exe"
 $Reqs = Join-Path $BackendDir "requirements.txt"
-$StartScript = Join-Path $Root "start-jarvis.ps1"
+$StartScript = Join-Path $Root "start-edith.ps1"
 $SpotifyScript = Join-Path $Root "setup-spotify.ps1"
 
-$WhisperModel = if ($env:JARVIS_WHISPER_MODEL) { $env:JARVIS_WHISPER_MODEL } else { "small" }
+$WhisperModel = if ($env:EDITH_WHISPER_MODEL) { $env:EDITH_WHISPER_MODEL } else { "large-v3-turbo" }
 $TtsVoice     = if ($env:EDITH_TTS_VOICE)      { $env:EDITH_TTS_VOICE }      else { "en_US-lessac-medium" }
-$LlmModel     = if ($env:JARVIS_LLM_MODEL)     { $env:JARVIS_LLM_MODEL }     else { "qwen2.5:3b" }
-$OllamaUrl    = if ($env:JARVIS_OLLAMA_URL)    { $env:JARVIS_OLLAMA_URL.TrimEnd("/") } else { "http://127.0.0.1:11434" }
+$LlmModel     = if ($env:EDITH_LLM_MODEL)     { $env:EDITH_LLM_MODEL }     else { "qwen2.5:3b" }
+$OllamaUrl    = if ($env:EDITH_OLLAMA_URL)    { $env:EDITH_OLLAMA_URL.TrimEnd("/") } else { "http://127.0.0.1:11434" }
 
 $hasWarnings = $false
 

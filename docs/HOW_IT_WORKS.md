@@ -49,7 +49,7 @@ Here is the exact lifecycle of a voice command from microphone to action:
    - **PowerShell Safety:** Only read-only/harmless commands in `SAFE_COMMANDS` (`backend/config.py`) run automatically. Anything else pops up an **APPROVE / CANCEL** prompt on the HUD and auto-cancels after 30 seconds.
    - **Internet Q&A (`backend/web_answer.py`):** Factual/theoretical questions fetch free search snippets via `ddgs` and summarize them in **one spoken paragraph** using `qwen2.5:3b` with **zero tools** (protecting you from web prompt injection).
 
-6. **Spoken & Visual Reply (`backend/tts_engine.py` + `hud/jarvis_hud.py`)**
+6. **Spoken & Visual Reply (`backend/tts_engine.py` + `hud/edith_hud.py`)**
    - The backend pushes state updates over `ws://127.0.0.1:8765` to the PySide6 HUD.
    - `TTSEngine` speaks the reply (using Piper for English and Edge Neural TTS for Hindi) while pausing mic wake detection so E.D.I.T.H. never hears herself.
 
@@ -59,7 +59,7 @@ Here is the exact lifecycle of a voice command from microphone to action:
 
 ```powershell
 # 1. Base setup (creates venv, installs packages, caches Whisper + Piper + Ollama LLM)
-powershell -ExecutionPolicy Bypass -File .\setup-jarvis.ps1
+powershell -ExecutionPolicy Bypass -File .\setup-edith.ps1
 
 # 2. Optional: Pull local vision model for "What's on my screen?" & "Open this link"
 ollama pull qwen2.5vl:3b
@@ -68,7 +68,7 @@ ollama pull qwen2.5vl:3b
 powershell -ExecutionPolicy Bypass -File .\setup-spotify.ps1
 
 # 4. Launch E.D.I.T.H.
-powershell -ExecutionPolicy Bypass -File .\start-jarvis.ps1
+powershell -ExecutionPolicy Bypass -File .\start-edith.ps1
 ```
 *(Or double-click `launch-edith-silent.vbs` to run without a console window.)*
 
@@ -90,7 +90,7 @@ All personal files live inside `backend/models/` or `backend/.env` and are **git
    - Casual personality: edit `CHAT_SYSTEM_PROMPT` and small-talk replies in `backend/llm_router.py`.
    - Voice model: set `EDITH_TTS_VOICE` env var (default `en_US-lessac-high`; try `en_GB-cori-high` or `en_US-amy-medium`).
 5. **Models & Storage Drive:**
-   - Override models via env vars: `JARVIS_WHISPER_MODEL`, `JARVIS_LLM_MODEL`, `JARVIS_VISION_MODEL`.
+   - Override models via env vars: `EDITH_WHISPER_MODEL`, `EDITH_LLM_MODEL`, `EDITH_VISION_MODEL`.
    - Move Ollama models off `C:` by setting the Windows User env var `OLLAMA_MODELS=D:\OllamaModels`.
 
 ---
