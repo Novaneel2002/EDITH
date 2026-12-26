@@ -541,6 +541,15 @@ class CommandExecutor:
             return {"ok": True, "action_label": "Putting laptop to sleep...", "detail": ""}
 
         if act == "hibernate_pc":
+            if not confirmed:
+                return {
+                    "ok": False,
+                    "confirm_required": True,
+                    "tool_name": "system_control",
+                    "tool_args": {"action": "hibernate_pc"},
+                    "action_label": "Confirm Hibernate",
+                    "detail": "Hibernate your laptop now?",
+                }
             def _do_hibernate():
                 try:
                     powrprof = ctypes.windll.powrprof

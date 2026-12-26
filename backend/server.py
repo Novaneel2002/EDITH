@@ -1,6 +1,7 @@
 import asyncio
 import json
 import random
+import re
 import signal
 import time
 from typing import Any, Dict, Optional, Set
@@ -23,6 +24,16 @@ READY_GREETINGS = [
     "Hey there! Coffee's imaginary, but I'm wide awake and ready!",
     "I'm up and I'm ready — hit me with it!",
 ]
+
+
+_APPROVE_RE = re.compile(
+    r"^(?:(?:ok|okay|yes|yeah)\s+)?(?:approve|approved|confirm|confirmed|yes|yeah|yep|yup|proceed|go\s+ahead|do\s+it|allow|sure)(?:\s+(?:it|please|that))?$",
+    re.IGNORECASE,
+)
+_DECLINE_RE = re.compile(
+    r"^(?:(?:no|nope|nah|ok|okay)\s+)?(?:decline|declined|cancel|no|nope|nah|deny|denied|reject|stop|abort|never\s*mind|don'?t(?:\s+do\s+it)?)(?:\s+(?:it|please|that|thanks))?$",
+    re.IGNORECASE,
+)
 
 
 class EdithServer:
@@ -308,12 +319,24 @@ class EdithServer:
         self._cancel_auto_idle()
         self._cancel_standby_timer()
         self._enter_active_session()
-        self.pending_confirmation = None
-        screen_ctx = get_active_window_context()
-        self._append_chat("user", cleaned)
-        await self.set_state("thinking", "Processing command...", transcript=cleaned)
 
         try:
+            if self.pending_confirmation is not None:
+                low = re.sub(r"\s+", " ", cleaned.lower()).strip(" .!?,")
+                if _APPROVE_RE.match(low):
+                    self._append_chat("user", cleaned)
+                    await self.handle_confirmation(True)
+                    return
+                if _DECLINE_RE.match(low):
+                    self._append_chat("user", cleaned)
+                    await self.handle_confirmation(False)
+                    return
+
+            self.pending_confirmation = None
+            screen_ctx = get_active_window_context()
+            self._append_chat("user", cleaned)
+            await self.set_state("thinking", "Processing command...", transcript=cleaned)
+
             decision = await self.llm.route(cleaned, screen_ctx=screen_ctx)
             kind = decision.get("type")
 
@@ -343,14 +366,15 @@ class EdithServer:
                         "transcript": cleaned,
                         "seq": seq,
                     }
+                    confirm_label = result.get("action_label", "Confirm")
                     await self.set_state(
                         "confirm",
-                        result.get("detail", "Confirm action?"),
+                        f"{result.get('detail', 'Confirm action?')} (Say 'approve' or 'decline')",
                         transcript=cleaned,
-                        extra={"action_label": result.get("action_label", "Confirm")},
+                        extra={"action_label": confirm_label},
                     )
                     if self.tts:
-                        self.tts.speak("This needs your approval on screen.")
+                        self.tts.speak(f"{confirm_label}. Say approve or decline.")
                     asyncio.create_task(self._expire_confirmation(seq))
                     return
 
@@ -408,7 +432,10 @@ class EdithServer:
             return
 
         if not approved:
-            await self.set_state("done", "Command cancelled.", transcript=pending["transcript"], extra={"action_label": "Cancelled"})
+            self._append_chat("assistant", "Command declined.")
+            await self.set_state("done", "Command declined.", transcript=pending["transcript"], extra={"action_label": "Declined"})
+            if self.tts:
+                self.tts.speak("Declined.")
             self._schedule_return_to_idle(2.2)
             return
 
@@ -422,6 +449,7 @@ class EdithServer:
         label = result.get("action_label", "Done")
         detail = result.get("detail", "")
         final_state = "done" if result.get("ok") else "error"
+        self._append_chat("assistant", detail or label)
         await self.set_state(final_state, detail or label, transcript=pending["transcript"], extra={"action_label": label})
         if self.tts:
             self.tts.speak(label)
